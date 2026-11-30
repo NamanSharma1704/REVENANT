@@ -77,10 +77,14 @@ async def send_pages(
     pages: list[list[discord.Embed]],
     *,
     empty_message: str,
-    ephemeral: bool = False,
+    ephemeral: bool = True,
     content: str | None = None,
 ) -> None:
-    """Reply to an interaction (deferred or not) with paginated embeds."""
+    """Reply to an interaction (deferred or not) with paginated embeds.
+
+    Replies are private by default ("Only you can see this"), so command
+    results never clutter a channel. Automatic feed posts are not affected.
+    """
     pages = [p for p in pages if p]
     send = interaction.followup.send if interaction.response.is_done() else None
     if not pages:

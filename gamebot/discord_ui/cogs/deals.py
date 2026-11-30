@@ -40,25 +40,25 @@ class Deals(commands.GroupCog, group_name="deals", group_description="PC game de
 
     @app_commands.command(name="latest", description="Current PC game deals, Indian prices first")
     async def latest(self, interaction: discord.Interaction) -> None:
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True, thinking=True)
         await self._send_deals(interaction, await self.bot.deals.latest(limit=50))
 
     @app_commands.command(name="top", description="The biggest discounts right now")
     @app_commands.describe(limit="How many deals to show (1 to 25)")
     async def top(self, interaction: discord.Interaction, limit: app_commands.Range[int, 1, 25] = 10) -> None:
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True, thinking=True)
         await self._send_deals(interaction, await self.bot.deals.top(limit))
 
     @app_commands.command(name="search", description="Find the best Indian price for a game")
     @app_commands.describe(game="Game title to search for")
     @app_commands.checks.cooldown(1, 5.0, key=lambda i: i.user.id)
     async def search(self, interaction: discord.Interaction, game: app_commands.Range[str, 2, 100]) -> None:
-        await interaction.response.defer()
+        await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             quotes = await self.bot.deals.search(game)
         except SourceError:
             await interaction.followup.send(
-                embed=error_embed("Deal sources are unreachable right now. Please try again later.")
+                embed=error_embed("Deal sources are unreachable right now. Please try again later."), ephemeral=True
             )
             return
         show_usd = self.bot.settings.show_usd_reference

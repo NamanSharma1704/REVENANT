@@ -42,7 +42,7 @@ Discord does not allow a command to be both runnable on its own and have subcomm
 | `/setup reminders <on/off>` | 7-day and 2-day departure reminders (Manage Server) |
 | `/setup view` | Show this server's configuration |
 
-Multi-result commands are paginated with buttons. Feeds: *Epic Games freebies*, *PC game deals*, *Game Pass: games added*, *Game Pass: games leaving* (reminders go here too), *Game Pass: upcoming games*.
+Every command reply is private: only the person who ran the command sees it ("Only you can see this"), so lookups never clutter a channel. The automatic updates are still posted publicly in the channel chosen with `/setup`. Multi-result commands are paginated with buttons. Feeds: *Epic Games freebies*, *PC game deals*, *Game Pass: games added*, *Game Pass: games leaving* (reminders go here too), *Game Pass: upcoming games*.
 
 ## Setup
 
