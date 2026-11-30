@@ -83,9 +83,12 @@ def epic_embed(game: EpicFreeGame, show_source: bool = True) -> discord.Embed:
     if game.description:
         lines += ["", truncate(game.description, 300)]
 
-    embed = discord.Embed(
-        title=truncate(game.title, 256), url=game.store_url, description="\n".join(lines), color=EPIC_COLOR
-    )
+    url = game.store_url
+    if "/p/" not in url and "/bundles/" not in url:
+        # No product page (e.g. "Mystery Game"): several such cards would share the free-games
+        # page URL, and Discord merges embeds of one message that share a URL.
+        url = f"{url.split('#')[0]}#{game.offer_id}"
+    embed = discord.Embed(title=truncate(game.title, 256), url=url, description="\n".join(lines), color=EPIC_COLOR)
     if show_source:
         embed.set_author(name=f"{EPIC_LABEL} · {'FREE NOW' if current else 'FREE NEXT'}")
     kind = OFFER_TYPES.get(game.offer_type, game.offer_type.replace("_", " ").title())

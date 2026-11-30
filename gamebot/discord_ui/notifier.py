@@ -117,6 +117,9 @@ _HEADINGS = {
 def heading_for(kind: str, payloads: list[dict[str, Any]]) -> str:
     """The big heading above a post (Discord markdown "##"). It names the source, so it
     is easy to tell Epic, Steam and Xbox posts apart in a busy channel."""
+    if kind in ("epic_current", "epic_upcoming") and len(payloads) > 1:
+        when = "now" if kind == "epic_current" else "next"
+        return f"## 🎁 Epic Games · {len(payloads)} free games {when}"
     if kind == "deal":
         stores = {p.get("shop_name") or "Store" for p in payloads}
         noun = "deal" if len(payloads) == 1 else "deals"
