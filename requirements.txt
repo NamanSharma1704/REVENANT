@@ -1,5 +1,8 @@
 # Runtime dependencies (pinned for reproducible deploys)
 discord.py[voice]==2.7.1  # voice adds PyNaCl and davey (Discord's voice encryption)
+# davey 0.2 needs prepare/execute_transition calls that discord.py 2.7.1 never makes, so
+# voice encryption never starts and listeners hear silence. Keep 0.1.x until discord.py catches up.
+davey==0.1.7
 aiosqlite==0.22.1
 feedparser==6.0.14
 beautifulsoup4==4.15.0

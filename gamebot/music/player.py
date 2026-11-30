@@ -22,7 +22,7 @@ from gamebot.music.queue import MusicQueue
 from gamebot.music.sources import MusicResolver, spotify_track_artwork
 from gamebot.music.ytdl import deno_path
 from gamebot.music.views import MusicControls, finished_embed, now_playing_embed, queue_pages
-from gamebot.music.voice import TrackedVoiceClient, VoiceLog, voice_diagnostics
+from gamebot.music.voice import TrackedVoiceClient, VoiceLog, voice_diagnostics, without_ids
 
 if TYPE_CHECKING:
     from discord.ext import commands
@@ -128,6 +128,7 @@ class GuildPlayer:
             has_song=self.queue.current is not None,
             elapsed_seconds=round(self.elapsed),
             audio_from=self.stream.via if self.stream else None,
+            audio_note=without_ids(self.stream.note) if self.stream else None,
             opus_passthrough=self.stream.is_opus if self.stream else None,
             queued=len(self.queue.upcoming),
             card_posted=self.panel is not None,
@@ -260,6 +261,9 @@ class GuildPlayer:
 
         self.stream = stream
         track.played_via = stream.via
+        if stream.via != "YouTube" and stream.note:
+            self.manager.youtube_fallbacks += 1
+            self.manager.last_youtube_error = without_ids(stream.note)
         track.duration = track.duration or stream.duration
         track.artwork = track.artwork or stream.artwork
         try:
@@ -422,6 +426,8 @@ class MusicManager:
         self.voice_log = VoiceLog.install()
         self.self_test: dict[str, Any] = {"ok": None, "status": "waiting"}
         self.last_problem: str | None = None
+        self.youtube_fallbacks = 0  # songs that had to come from SoundCloud
+        self.last_youtube_error: str | None = None
         self._self_test_task: asyncio.Task | None = None
 
     def start_self_test(self, delay: float = 90) -> None:
@@ -445,6 +451,8 @@ class MusicManager:
             "js_runtime": deno_path() is not None,
             "self_test": self.self_test,
             "last_problem": self.last_problem,
+            "youtube_fallbacks": self.youtube_fallbacks,
+            "last_youtube_error": self.last_youtube_error,
             "sessions": [player.diagnostics() for player in self.players.values()],
             "voice_log": list(self.voice_log.lines),
         }

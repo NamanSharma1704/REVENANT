@@ -418,3 +418,15 @@ def test_tracked_voice_client_counts_packets_and_unencrypted_frames():
 
 async def _record(store, kwargs):
     store.append(kwargs)
+
+
+def test_voice_encryption_library_matches_discord_py():
+    """davey 0.2 needs transition calls discord.py 2.7.1 never makes: the bot then plays silence.
+
+    If this fails after an upgrade, check that the new discord.py calls
+    DaveSession.prepare_transition/execute_transition before allowing davey 0.2.
+    """
+    from importlib.metadata import version
+
+    assert version("discord.py") == "2.7.1"
+    assert version("davey").startswith("0.1."), "davey 0.2+ breaks voice with discord.py 2.7.1 (see requirements.txt)"

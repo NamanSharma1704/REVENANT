@@ -12,6 +12,7 @@ from __future__ import annotations
 import collections
 import logging
 import math
+import re
 import time
 from typing import Any
 
@@ -80,7 +81,7 @@ def voice_diagnostics(voice: Any, guild: discord.Guild) -> dict[str, Any]:
         "transport_mode": getattr(voice, "mode", None) if isinstance(getattr(voice, "mode", None), str) else None,
         "latency_ms": round(latency * 1000) if math.isfinite(latency) else None,
         "dave_version": getattr(conn, "dave_protocol_version", None),
-        "dave_status": getattr(getattr(dave, "status", None), "name", None),
+        "dave_status": str(dave.status).rsplit(".", 1)[-1] if dave is not None else None,
         "dave_ready": bool(getattr(conn, "can_encrypt", False)),
         "dave_pending_transitions": len(getattr(conn, "dave_pending_transitions", {}) or {}),
         "bot_server_muted": getattr(state, "mute", None),
@@ -97,6 +98,14 @@ def voice_diagnostics(voice: Any, guild: discord.Guild) -> dict[str, Any]:
         except Exception:  # stats are optional
             pass
     return info
+
+
+def without_ids(text: str | None) -> str | None:
+    """An error message with video ids and links removed (so /healthz never reveals what was played)."""
+    if not text:
+        return text
+    text = re.sub(r"https?://\S+", "<link>", text)
+    return re.sub(r"\[(\w+)\] [\w-]{6,}: ", r"[\1] ", text)[:300]
 
 
 class VoiceLog(logging.Handler):
