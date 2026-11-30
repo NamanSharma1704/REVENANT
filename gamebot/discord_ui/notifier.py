@@ -101,12 +101,40 @@ def build_messages(
 
 
 class Notifier:
-    def __init__(self, client: discord.Client, repo: Repository, settings: Settings) -> None:
+    def __init__(self, client: discord.Client, repo: Repository, settings: Settings, webhooks: Any = None) -> None:
         self.client = client
         self.repo = repo
         self.settings = settings
+        self.webhooks = webhooks  # DiscordSettingsStore: finds the bot's webhook in a channel
         self._lock = asyncio.Lock()
         self.held_kinds: set[str] = set()  # kinds not to deliver yet (see RestartSeeder)
+
+    async def _send(self, guild_id: int, channel_id: int, messages: list[list[discord.Embed]]) -> tuple[int | None, int]:
+        """Post messages; returns (last message id, messages sent).
+
+        Uses the channel's webhook when there is one, because webhooks can post
+        in read-only channels. Otherwise (or if the webhook was deleted) the bot
+        posts as itself, which needs Send Messages and Embed Links.
+        """
+        done = 0
+        last_id: int | None = None
+        hook = await self.webhooks.find_webhook(guild_id, channel_id) if self.webhooks else None
+        if hook is not None:
+            user = getattr(self.client, "user", None)
+            identity = {"username": user.display_name, "avatar_url": user.display_avatar.url} if user else {}
+            try:
+                for embeds in messages:
+                    message = await hook.send(embeds=embeds, allowed_mentions=NO_MENTIONS, wait=True, **identity)
+                    last_id, done = message.id, done + 1
+                return last_id, done
+            except discord.NotFound:
+                log.info("Webhook in channel %s is gone; posting as the bot instead", channel_id)
+                self.webhooks.forget_webhook(channel_id)
+        channel = await self._channel(channel_id)
+        for embeds in messages[done:]:  # never repeat what the webhook already posted
+            message = await channel.send(embeds=embeds, allowed_mentions=NO_MENTIONS)
+            last_id, done = message.id, done + 1
+        return last_id, done
 
     async def _channel(self, channel_id: int) -> discord.abc.Messageable:
         channel = self.client.get_channel(channel_id)
@@ -170,14 +198,9 @@ class Notifier:
             if all(guild_id in delivered[i] for i in ids):
                 continue
             try:
-                channel = await self._channel(channel_id)
-                last_message = None
-                for embeds in messages:
-                    last_message = await channel.send(embeds=embeds, allowed_mentions=NO_MENTIONS)
-                    sent += 1
-                await self.repo.record_delivery(
-                    ids, guild_id, channel_id, now, message_id=last_message.id if last_message else None
-                )
+                last_id, count = await self._send(guild_id, channel_id, messages)
+                sent += count
+                await self.repo.record_delivery(ids, guild_id, channel_id, now, message_id=last_id)
             except (discord.Forbidden, discord.NotFound, ChannelUnusable) as exc:
                 log.warning("Cannot post %s to guild %s channel %s: %s", kind, guild_id, channel_id, exc)
                 await self.repo.record_delivery(ids, guild_id, channel_id, now, error=str(exc)[:300])

@@ -150,3 +150,57 @@ async def test_reminder_wording_uses_the_delivery_day(repo, settings):
     await repo.enqueue("gp_leaving_reminder", "2026-12-15:7d", payload, NOW)
     await notifier.dispatch_pending(datetime(2026, 12, 13, 6, tzinfo=timezone.utc))  # queued at 7 days, posted 2 days out
     assert channel.sent[0][0].title == "Reminder: leaving Game Pass in 2 days"
+
+
+
+class FakeWebhookSender:
+    def __init__(self, fail_after=None):
+        self.sent = []
+        self.fail_after = fail_after
+
+    async def send(self, *, embeds, allowed_mentions, wait, **identity):
+        assert allowed_mentions.everyone is False and wait is True
+        if self.fail_after is not None and len(self.sent) >= self.fail_after:
+            raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Webhook")
+        self.sent.append((embeds, identity))
+        return SimpleNamespace(id=5000 + len(self.sent))
+
+
+class FakeWebhookStore:
+    def __init__(self, hook):
+        self.hook = hook
+        self.forgotten = []
+
+    async def find_webhook(self, guild_id, channel_id):
+        return self.hook
+
+    def forget_webhook(self, channel_id):
+        self.forgotten.append(channel_id)
+        self.hook = None
+
+
+async def test_posts_through_the_channel_webhook_when_available(repo, settings):
+    await repo.set_guild_channel(1, "gp_upcoming", 10, NOW)
+    channel, hook = FakeChannel(fail_with=_http_error(discord.Forbidden, 403)), FakeWebhookSender()
+    client = FakeClient({10: channel})
+    client.user = SimpleNamespace(display_name="REVENANT", display_avatar=SimpleNamespace(url="https://cdn/avatar.png"))
+    notifier = Notifier(client, repo, settings, webhooks=FakeWebhookStore(hook))
+    await _queue_gamepass(repo, ["A"])
+    await notifier.dispatch_pending(NOW)
+    assert len(hook.sent) == 1 and channel.sent == []  # read-only channel: the bot itself could not send
+    assert hook.sent[0][1] == {"username": "REVENANT", "avatar_url": "https://cdn/avatar.png"}
+    rows = await repo.db.fetchall("SELECT status FROM notification_deliveries")
+    assert [r["status"] for r in rows] == ["sent"]
+
+
+async def test_deleted_webhook_falls_back_without_reposting(repo, settings):
+    await repo.set_guild_channel(1, "gp_upcoming", 10, NOW)
+    channel, hook = FakeChannel(), FakeWebhookSender(fail_after=1)
+    store = FakeWebhookStore(hook)
+    notifier = Notifier(FakeClient({10: channel}), repo, settings, webhooks=store)
+
+    messages = [[discord.Embed(title="one")], [discord.Embed(title="two")], [discord.Embed(title="three")]]
+    last_id, count = await notifier._send(1, 10, messages)
+    assert [m[0][0].title for m in hook.sent] == ["one"]
+    assert [m[0].title for m in channel.sent] == ["two", "three"]  # only what the webhook had not posted
+    assert count == 3 and store.forgotten == [10]

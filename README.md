@@ -53,7 +53,7 @@ Multi-result commands are paginated with buttons. Feeds: *Epic Games freebies*, 
 
    `https://discord.com/oauth2/authorize?client_id=YOUR_APP_ID&scope=bot+applications.commands&permissions=536890368`
 
-   Manage Webhooks lets the bot remember each server's `/setup` choices inside Discord (see "Where settings are kept" below). The bot never posts through webhooks and doesn't need Administrator.
+   Manage Webhooks lets the bot remember each server's `/setup` choices inside Discord and post in read-only announcement channels (see "Where settings are kept" below). The bot doesn't need Administrator.
 4. So the **Add App** button on the bot's profile works too, open **Installation** in the Developer Portal and, under **Default Install Settings > Guild Install**, add the `bot` scope next to `applications.commands` and the same four permissions. Without the `bot` scope, that button adds only the slash commands, and the bot cannot post in that server (`/setup` then explains this). **User Install** ("Add to My Apps") is optional: it lets people use the lookup commands, such as `/epic free` and `/deals search`, in DMs and other servers, but never posts feeds; `/setup` is not offered there.
 
 ### 2. Get an IsThereAnyDeal API key
@@ -123,7 +123,11 @@ In your server, run `/setup here` in the channel that should get every update. T
 
 ### Where settings are kept
 
-Each server's `/setup` choices are saved in the database **and** in Discord itself: for every channel that receives updates, the bot keeps one webhook there named after its feeds, for example `REVENANT feeds: epic deals added leaving upcoming`. On start, and when it joins a server, the bot reads these back, so settings survive hosts that wipe the database (Render's free plan) and moving the bot to another host. Deleting a channel deletes its webhook and therefore its setting. The webhooks are never used to post. This needs the **Manage Webhooks** permission; without it `/setup` still works but, on such hosts, only until the next restart, and `/setup view` says so.
+Each server's `/setup` choices are saved in the database **and** in Discord itself: for every channel that receives updates, the bot keeps one webhook there named after its feeds, for example `REVENANT feeds: epic deals added leaving upcoming`. On start, and when it joins a server, the bot reads these back, so settings survive hosts that wipe the database (Render's free plan) and moving the bot to another host. Deleting a channel deletes its webhook and therefore its setting.
+
+The same webhook is how updates are posted (with the bot's name and avatar). Webhooks can post in channels that are read-only for members, so `/setup here` works in an announcement channel **without anyone editing channel permissions**: the bot only needs to be able to see the channel. Without Manage Webhooks the bot posts as itself instead, which needs Send Messages and Embed Links in the channel, and on hosts that wipe storage `/setup` then lasts only until the next restart (`/setup view` says so). If a webhook is deleted by hand, the bot falls back to posting as itself.
+
+Only people with **Manage Server** can add a bot to a server (a Discord rule) or use `/setup`. A server owner can let other roles use `/setup` under Server Settings > Integrations > REVENANT.
 
 Channels can also be set with environment variables (`ALL_FEEDS_CHANNEL_IDS`, or `EPIC_CHANNEL_ID` and friends, each taking comma-separated IDs, one channel per server). They are applied after the stored settings, so they take priority; leave them empty to manage everything with `/setup`.
 

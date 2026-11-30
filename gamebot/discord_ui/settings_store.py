@@ -9,9 +9,13 @@ after the feeds that channel gets, for example
 
 On start, and when it joins a server, the bot reads them back. A webhook
 belongs to its channel, so deleting the channel also deletes that setting.
-The webhooks are never used to post. This needs the Manage Webhooks
-permission; without it /setup still works, but only until the next restart
-on hosts that wipe storage.
+
+The same webhook is also how updates are posted: webhooks can post in
+read-only channels (where members, and so the bot, may not send messages),
+so /setup works in announcement channels without anyone editing channel
+permissions. This needs the Manage Webhooks permission; without it the bot
+posts as itself, which needs Send Messages and Embed Links, and on hosts
+that wipe storage /setup only lasts until the next restart.
 """
 
 from __future__ import annotations
@@ -66,6 +70,27 @@ def channels_from_config(config: dict[str, Any] | None) -> dict[int, set[str]]:
 class DiscordSettingsStore:
     def __init__(self, client: discord.Client) -> None:
         self.client = client
+        self._by_channel: dict[int, discord.Webhook] = {}  # cache for posting
+
+    async def find_webhook(self, guild_id: int, channel_id: int) -> discord.Webhook | None:
+        """The bot's webhook in a channel, used to post there even if the channel is read-only."""
+        hook = self._by_channel.get(channel_id)
+        if hook is not None:
+            return hook
+        guild = self.client.get_guild(guild_id)
+        if guild is None or not self.can_store(guild):
+            return None
+        try:
+            for found in await self._own_webhooks(guild):
+                if found.channel_id is not None:
+                    self._by_channel[found.channel_id] = found
+        except discord.HTTPException as exc:
+            log.warning("Could not look up webhooks in %s: %s", guild.name, exc)
+            return None
+        return self._by_channel.get(channel_id)
+
+    def forget_webhook(self, channel_id: int) -> None:
+        self._by_channel.pop(channel_id, None)
 
     @staticmethod
     def can_store(guild: discord.Guild) -> bool:
@@ -132,4 +157,6 @@ class DiscordSettingsStore:
         except discord.HTTPException as exc:
             log.warning("Could not store settings for %s in Discord: %s", guild.name, exc)
             return False
+        finally:
+            self._by_channel.clear()  # webhooks may have been created, renamed or removed
         return True

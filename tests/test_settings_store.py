@@ -191,4 +191,20 @@ def test_cannot_post_message_names_the_role_and_the_fix():
     channel = SimpleNamespace(mention="#portal")
     text = _cannot_post_message(channel, me, ["Send Messages", "Embed Links"])
     assert "**Send Messages, Embed Links**" in text
-    assert "add the **REVENANT** role" in text and "Everyone else stays read-only" in text
+    assert "add the **REVENANT** role" in text and "Nobody else" in text
+
+
+def test_read_only_channels_work_through_the_webhook():
+    import discord
+
+    from gamebot.discord_ui.cogs.setup import can_post, missing_permissions
+
+    read_only = discord.Permissions(view_channel=True, manage_webhooks=True)  # sending denied
+    assert can_post(read_only) == (True, False)
+    normal = discord.Permissions(view_channel=True, send_messages=True, embed_links=True, manage_webhooks=True)
+    assert can_post(normal) == (True, True)
+    no_webhooks = discord.Permissions(view_channel=True, send_messages=True, embed_links=True)
+    assert can_post(no_webhooks) == (False, True)
+    hidden = discord.Permissions(manage_webhooks=True)  # cannot see the channel at all
+    assert can_post(hidden) == (False, False)
+    assert missing_permissions(hidden) == ["View Channel"]

@@ -71,8 +71,8 @@ class GameBot(commands.Bot):
         self.repo = Repository(self.db)
         self.web = build_http(settings)  # note: discord.Client already uses self.http
         self.epic, self.deals, self.gamepass = build_services(settings, self.web, self.repo)
-        self.notifier = Notifier(self, self.repo, settings)
         self.settings_store = DiscordSettingsStore(self)
+        self.notifier = Notifier(self, self.repo, settings, webhooks=self.settings_store)
         self.seeder: RestartSeeder | None = None
         self.scheduler = Scheduler(
             self.repo, after_job=self._after_job, heartbeat_file=settings.database_path.parent / "heartbeat"

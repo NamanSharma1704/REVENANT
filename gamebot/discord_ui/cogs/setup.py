@@ -30,8 +30,16 @@ HERE_CHOICES = [app_commands.Choice(name="All updates", value="all"), *FEED_CHOI
 REQUIRED_PERMISSIONS = ("view_channel", "send_messages", "embed_links")
 
 
-def _missing_permissions(channel: discord.abc.GuildChannel, me: discord.Member) -> list[str]:
-    perms = channel.permissions_for(me)
+def can_post(perms: discord.Permissions) -> tuple[bool, bool]:
+    """(via its webhook, as itself). A webhook can post even where sending is denied (read-only channels)."""
+    via_webhook = bool(perms.view_channel and perms.manage_webhooks)
+    as_bot = all(getattr(perms, p) for p in REQUIRED_PERMISSIONS)
+    return via_webhook, as_bot
+
+
+def missing_permissions(perms: discord.Permissions) -> list[str]:
+    if not perms.view_channel:
+        return ["View Channel"]
     return [p.replace("_", " ").title() for p in REQUIRED_PERMISSIONS if not getattr(perms, p)]
 
 
@@ -39,10 +47,9 @@ def _cannot_post_message(channel: discord.abc.GuildChannel, me: discord.Member, 
     """Explain what is missing and exactly how to fix it, e.g. for read-only channels."""
     role = me.top_role.name if me.top_role and not me.top_role.is_default() else me.display_name
     return (
-        f"I can't post in {channel.mention}: I'm missing **{', '.join(missing)}** there. "
-        "This usually means the channel is read-only for everyone.\n\n"
+        f"I can't post in {channel.mention}: I'm missing **{', '.join(missing)}** there.\n\n"
         f"**To fix it:** Edit Channel > Permissions > add the **{role}** role and allow "
-        "**View Channel**, **Send Messages** and **Embed Links**. Everyone else stays read-only. "
+        "**View Channel**, **Send Messages** and **Embed Links**. Nobody else's permissions change. "
         "Then run this command again."
     )
 
@@ -70,8 +77,8 @@ class Setup(commands.GroupCog, group_name="setup", group_description="Configure 
 
     # ------------------------------------------------------------------ helpers
 
-    async def _save(self, guild: discord.Guild, feeds: list[str]) -> str:
-        """Store the server's settings in Discord; returns a note for the reply (empty if all good)."""
+    async def _save(self, guild: discord.Guild, feeds: list[str]) -> tuple[bool, str]:
+        """Store the server's settings in Discord; returns (stored, note for the reply)."""
         stored = await self.bot.settings_store.save(guild, await self.bot.repo.get_guild(guild.id))
         note = ""
         if not stored and self.bot.settings.ephemeral_storage:
@@ -85,7 +92,7 @@ class Setup(commands.GroupCog, group_name="setup", group_description="Configure 
                 "(such as `EPIC_CHANNEL_ID`). Those win after a restart, so remove them to manage "
                 "everything with `/setup`."
             )
-        return note
+        return stored, note
 
     def _env_overrides(self, guild: discord.Guild, feeds: list[str]) -> bool:
         for feed in feeds:
@@ -96,15 +103,33 @@ class Setup(commands.GroupCog, group_name="setup", group_description="Configure 
         return False
 
     async def _set_channel(self, interaction: discord.Interaction, feeds: list[str], channel: discord.TextChannel, label: str) -> None:
-        assert interaction.guild is not None
-        missing = _missing_permissions(channel, interaction.guild.me)
-        if missing:
-            await interaction.followup.send(embed=error_embed(_cannot_post_message(channel, interaction.guild.me, missing)), ephemeral=True)
+        guild = interaction.guild
+        assert guild is not None
+        perms = channel.permissions_for(guild.me)
+        via_webhook, as_bot = can_post(perms)
+        if not (via_webhook or as_bot):
+            message = _cannot_post_message(channel, guild.me, missing_permissions(perms))
+            await interaction.followup.send(embed=error_embed(message), ephemeral=True)
             return
+
+        previous = await self.bot.repo.get_guild(guild.id) or {}
         now = datetime.now(timezone.utc)
         for feed in feeds:
-            await self.bot.repo.set_guild_channel(interaction.guild.id, feed, channel.id, now)
-        note = await self._save(interaction.guild, feeds)
+            await self.bot.repo.set_guild_channel(guild.id, feed, channel.id, now)
+        stored, note = await self._save(guild, feeds)
+        if not stored and not as_bot:
+            # The webhook was the only way to post here (read-only channel) and it could not be created.
+            for feed in feeds:
+                await self.bot.repo.set_guild_channel(guild.id, feed, previous.get(f"{feed}_channel_id"), now)
+            await self._save(guild, feeds)
+            await interaction.followup.send(
+                embed=error_embed(
+                    f"I couldn't set up posting in {channel.mention}. Please try again in a moment. If it keeps "
+                    f"failing, allow **Send Messages** and **Embed Links** for my role in that channel."
+                ),
+                ephemeral=True,
+            )
+            return
         await interaction.followup.send(
             embed=info_embed("Saved", f"**{label}** will be posted in {channel.mention}.{note}"), ephemeral=True
         )
@@ -142,7 +167,7 @@ class Setup(commands.GroupCog, group_name="setup", group_description="Configure 
         now = datetime.now(timezone.utc)
         for key in feeds:
             await self.bot.repo.set_guild_channel(interaction.guild.id, key, None, now)
-        note = await self._save(interaction.guild, feeds)
+        _, note = await self._save(interaction.guild, feeds)
         await interaction.followup.send(
             embed=info_embed("Disabled", f"**{feed.name}** will no longer be posted.{note}"), ephemeral=True
         )
@@ -152,7 +177,7 @@ class Setup(commands.GroupCog, group_name="setup", group_description="Configure 
         assert interaction.guild is not None
         await interaction.response.defer(ephemeral=True, thinking=True)
         await self.bot.repo.set_guild_reminders(interaction.guild.id, enabled, datetime.now(timezone.utc))
-        note = await self._save(interaction.guild, [])
+        _, note = await self._save(interaction.guild, [])
         state = "on" if enabled else "off"
         await interaction.followup.send(
             embed=info_embed("Saved", f"Departure reminders are now **{state}**. They post in the Game Pass leaving channel.{note}"),
