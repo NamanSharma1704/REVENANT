@@ -71,12 +71,14 @@ async def _dry_run(settings: Settings, sources: list[str], db_path: str | None) 
             groups.setdefault((row["kind"], row["group_key"] or str(row["id"])), []).append(row)
         for (kind, _), rows in groups.items():
             messages = build_messages(kind, [r["payload"] for r in rows], settings)
-            for embeds in messages:
-                for embed in embeds:
-                    fields = "; ".join(f"{f.name}: {f.value}" for f in embed.fields[:4]).replace("\n", " ")
-                    print(f"[{kind}] {embed.title or embed.author.name} | {fields[:220]}")
-                    if len(embed) > 6000:
-                        raise AssertionError(f"Embed exceeds Discord's 6000 character limit: {embed.title}")
+            for out in messages:
+                if out.content:
+                    print(f"\n{out.content}")
+                for embed in out.embeds:
+                    detail = (embed.description or "").replace("\n", " ")
+                    print(f"  [{kind}] {embed.title} | {detail[:200]}")
+                if sum(len(e) for e in out.embeds) + len(out.content or "") > 6000:
+                    raise AssertionError(f"Message exceeds Discord's 6000 character limit ({kind})")
         kinds = Counter(r["kind"] for r in pending)
         print("\nBy kind:", dict(kinds) or "none")
     finally:

@@ -100,7 +100,8 @@ class DealsService:
             # Keep the source's order (by default ITAD's popularity rank), capped per run.
             for deal in candidates[: self.settings.deals_max_posts_per_run]:
                 key = f"{deal.source}:{deal.game_id}:{deal.shop_id}:{deal.price.amount_minor}{deal.price.currency}:{now.date()}"
-                if await self.repo.enqueue("deal", key, deal, now):
+                # One group per check: the deals go out together under a single heading.
+                if await self.repo.enqueue("deal", key, deal, now, group_key=f"deals|{now.isoformat(timespec='seconds')}"):
                     await self.repo.mark_deal_announced(deal, now)
                     result.new += 1
         extra = f"{inr_count} with verified INR pricing"

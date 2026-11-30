@@ -158,7 +158,7 @@ class FakeWebhookSender:
         self.sent = []
         self.fail_after = fail_after
 
-    async def send(self, *, embeds, allowed_mentions, wait, **identity):
+    async def send(self, *, embeds, allowed_mentions, wait, content=None, **identity):
         assert allowed_mentions.everyone is False and wait is True
         if self.fail_after is not None and len(self.sent) >= self.fail_after:
             raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Webhook")
@@ -199,7 +199,9 @@ async def test_deleted_webhook_falls_back_without_reposting(repo, settings):
     store = FakeWebhookStore(hook)
     notifier = Notifier(FakeClient({10: channel}), repo, settings, webhooks=store)
 
-    messages = [[discord.Embed(title="one")], [discord.Embed(title="two")], [discord.Embed(title="three")]]
+    from gamebot.discord_ui.notifier import Outgoing
+
+    messages = [Outgoing([discord.Embed(title=t)]) for t in ("one", "two", "three")]
     last_id, count = await notifier._send(1, 10, messages)
     assert [m[0][0].title for m in hook.sent] == ["one"]
     assert [m[0].title for m in channel.sent] == ["two", "three"]  # only what the webhook had not posted
@@ -233,3 +235,21 @@ async def test_game_pass_post_goes_out_without_art_after_the_wait(repo, settings
     await repo.enqueue("gp_upcoming", "entry:1", {"entry": entry, "article": None}, NOW, group_key="w|gp_upcoming")
     await notifier.dispatch_pending(NOW + timedelta(minutes=11))
     assert len(channel.sent) == 1 and channel.sent[0][1].thumbnail.url is None
+
+
+
+async def test_posts_carry_their_heading(repo, settings):
+    await repo.set_guild_channel(1, "gp_upcoming", 10, NOW)
+    channel = FakeChannel()
+    sent_content = []
+    original = channel.send
+
+    async def send(*, embeds, allowed_mentions=None, content=None, **kwargs):
+        sent_content.append(content)
+        return await original(embeds=embeds, allowed_mentions=allowed_mentions)
+
+    channel.send = send
+    notifier = Notifier(FakeClient({10: channel}), repo, settings)
+    await _queue_gamepass(repo, ["A", "B"])
+    await notifier.dispatch_pending(NOW)
+    assert sent_content == ["## 🎮 Xbox Game Pass · Coming soon"]

@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import OrderedDict
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
@@ -95,25 +96,60 @@ def game_titles(kind: str, payloads: list[dict[str, Any]]) -> set[str]:
     return set()
 
 
+@dataclass
+class Outgoing:
+    """One Discord message: optional text (the big source heading) plus up to 10 embeds."""
+
+    embeds: list[discord.Embed]
+    content: str | None = None
+
+
+_HEADINGS = {
+    "epic_current": "🎁 Epic Games · Free now",
+    "epic_upcoming": "🎁 Epic Games · Free next",
+    "gp_added": "🎮 Xbox Game Pass · Now available",
+    "gp_upcoming": "🎮 Xbox Game Pass · Coming soon",
+    "gp_leaving": "🎮 Xbox Game Pass · Leaving soon",
+    "gp_leaving_reminder": "🎮 Xbox Game Pass · Last chance",
+}
+
+
+def heading_for(kind: str, payloads: list[dict[str, Any]]) -> str:
+    """The big heading above a post (Discord markdown "##"). It names the source, so it
+    is easy to tell Epic, Steam and Xbox posts apart in a busy channel."""
+    if kind == "deal":
+        stores = {p.get("shop_name") or "Store" for p in payloads}
+        noun = "deal" if len(payloads) == 1 else "deals"
+        name = stores.pop() if len(stores) == 1 else "Game"
+        return f"## 🏷️ {name} {noun}"
+    return f"## {_HEADINGS[kind]}"
+
+
 def build_messages(
     kind: str,
     payloads: list[dict[str, Any]],
     settings: Settings,
     today: date | None = None,
     artwork: dict[str, str] | None = None,
-) -> list[list[discord.Embed]]:
-    """Turn one notification group into Discord messages (each a list of at most 10 embeds)."""
+) -> list[Outgoing]:
+    """Turn one notification group into Discord messages.
+
+    The first message starts with a big heading naming the source; the cards
+    below it then leave out their small header line, since it would repeat it.
+    """
     if kind in ("epic_current", "epic_upcoming"):
-        embeds = [E.epic_embed(epic_from_dict(p)) for p in payloads]
+        embeds = [E.epic_embed(epic_from_dict(p), show_source=False) for p in payloads]
     elif kind == "deal":
-        embeds = [E.deal_embed(deal_from_dict(p), settings.show_usd_reference) for p in payloads]
+        mixed = len({p.get("shop_name") for p in payloads}) > 1  # then each card names its store
+        embeds = [E.deal_embed(deal_from_dict(p), settings.show_usd_reference, show_source=mixed) for p in payloads]
     elif kind == "gp_leaving_reminder":
-        embeds = [e for p in payloads for e in E.leaving_reminder_embeds(p, today, artwork)]
+        embeds = [e for p in payloads for e in E.leaving_reminder_embeds(p, today, artwork, show_source=False)]
     elif kind in ("gp_added", "gp_upcoming", "gp_leaving"):
-        embeds = E.gamepass_notification(kind, payloads, artwork)
+        embeds = E.gamepass_notification(kind, payloads, artwork, show_source=False)
     else:
         raise ValueError(f"Unknown notification kind {kind!r}")
-    return [embeds[i : i + 10] for i in range(0, len(embeds), 10)]
+    chunks = [embeds[i : i + 10] for i in range(0, len(embeds), 10)]
+    return [Outgoing(chunk, heading_for(kind, payloads) if index == 0 else None) for index, chunk in enumerate(chunks)]
 
 
 class Notifier:
@@ -125,7 +161,7 @@ class Notifier:
         self._lock = asyncio.Lock()
         self.held_kinds: set[str] = set()  # kinds not to deliver yet (see RestartSeeder)
 
-    async def _send(self, guild_id: int, channel_id: int, messages: list[list[discord.Embed]]) -> tuple[int | None, int]:
+    async def _send(self, guild_id: int, channel_id: int, messages: list[Outgoing]) -> tuple[int | None, int]:
         """Post messages; returns (last message id, messages sent).
 
         Uses the channel's webhook when there is one, because webhooks can post
@@ -139,16 +175,18 @@ class Notifier:
             user = getattr(self.client, "user", None)
             identity = {"username": user.display_name, "avatar_url": user.display_avatar.url} if user else {}
             try:
-                for embeds in messages:
-                    message = await hook.send(embeds=embeds, allowed_mentions=NO_MENTIONS, wait=True, **identity)
+                for out in messages:
+                    message = await hook.send(
+                        content=out.content, embeds=out.embeds, allowed_mentions=NO_MENTIONS, wait=True, **identity
+                    )
                     last_id, done = message.id, done + 1
                 return last_id, done
             except discord.NotFound:
                 log.info("Webhook in channel %s is gone; posting as the bot instead", channel_id)
                 self.webhooks.forget_webhook(channel_id)
         channel = await self._channel(channel_id)
-        for embeds in messages[done:]:  # never repeat what the webhook already posted
-            message = await channel.send(embeds=embeds, allowed_mentions=NO_MENTIONS)
+        for out in messages[done:]:  # never repeat what the webhook already posted
+            message = await channel.send(content=out.content, embeds=out.embeds, allowed_mentions=NO_MENTIONS)
             last_id, done = message.id, done + 1
         return last_id, done
 

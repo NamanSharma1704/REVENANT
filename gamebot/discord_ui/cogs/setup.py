@@ -186,37 +186,49 @@ class Setup(commands.GroupCog, group_name="setup", group_description="Configure 
 
     @app_commands.command(name="preview", description="Privately see what each kind of automatic update looks like")
     async def preview(self, interaction: discord.Interaction) -> None:
-        """One real example per source, built exactly like the automatic posts."""
-        from gamebot.discord_ui.embeds import deal_embed, epic_embed, gamepass_embeds
+        """One real example per source, built by the same code as the automatic posts and
+        sent as separate messages, exactly as they appear in the channel."""
+        from gamebot.discord_ui.notifier import build_messages
+        from gamebot.models import to_jsonable
         from gamebot.services.gamepass_service import entry_from_row
 
         await interaction.response.defer(ephemeral=True, thinking=True)
-        embeds: list[discord.Embed] = []
-        games = await self.bot.epic.current() or await self.bot.epic.upcoming()
+        settings = self.bot.settings
+        posts = []  # (kind, payloads, artwork)
+        games = await self.bot.epic.current()
+        kind = "epic_current"
+        if not games:
+            games, kind = await self.bot.epic.upcoming(), "epic_upcoming"
         if games:
-            embeds.append(epic_embed(games[0]))
+            posts.append((kind, [to_jsonable(games[0])], None))
         deals = await self.bot.deals.latest(limit=20)
-        deal = next((d for d in deals if d.is_verified_inr), deals[0] if deals else None)
-        if deal:
-            embeds.append(deal_embed(deal, self.bot.settings.show_usd_reference))
-        for category, rows in (("upcoming", await self.bot.gamepass.upcoming()), ("added", await self.bot.gamepass.added())):
+        verified = [d for d in deals if d.is_verified_inr] or deals
+        if verified:
+            posts.append(("deal", [to_jsonable(d) for d in verified[:2]], None))
+        for kind, rows in (("gp_upcoming", await self.bot.gamepass.upcoming()), ("gp_added", await self.bot.gamepass.added())):
             if rows:
                 rows = rows[:3]
                 article = {"title": rows[0].get("article_title"), "url": rows[0].get("article_url")}
+                payloads = [{"entry": to_jsonable(entry_from_row(r)), "article": article} for r in rows]
                 artwork = {r["norm_title"]: r["artwork_url"] for r in rows if r.get("artwork_url")}
-                embeds.extend(gamepass_embeds(category, [entry_from_row(r) for r in rows], article, artwork=artwork))
+                posts.append((kind, payloads, artwork))
                 break
-        if not embeds:
+        if not posts:
             await interaction.followup.send(
                 embed=info_embed("Nothing to preview yet", "The bot is still collecting updates. Try again in a minute."),
                 ephemeral=True,
             )
             return
-        await interaction.followup.send(
-            content="**Preview** of the automatic updates, with real current data. Only you can see this.",
-            embeds=embeds,
-            ephemeral=True,
-        )
+
+        today = datetime.now(settings.timezone).date()
+        first = True
+        for kind, payloads, artwork in posts:
+            for out in build_messages(kind, payloads, settings, today, artwork):
+                content = out.content
+                if first:  # small grey note on the first message only
+                    content = "-# Preview of the automatic updates with real current data. Only you can see this.\n" + (content or "")
+                    first = False
+                await interaction.followup.send(content=content, embeds=out.embeds, ephemeral=True)
 
     @app_commands.command(name="view", description="Show this server's configuration")
     async def view(self, interaction: discord.Interaction) -> None:

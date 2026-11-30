@@ -66,7 +66,8 @@ def _plural(n: int, word: str) -> str:
 
 # ------------------------------------------------------------------ Epic
 
-def epic_embed(game: EpicFreeGame) -> discord.Embed:
+def epic_embed(game: EpicFreeGame, show_source: bool = True) -> discord.Embed:
+    """show_source=False for automatic posts, where a big heading above the card names the source."""
     current = game.status == "current"
     if game.original_price is not None:
         price = f"~~{game.original_price.format()}~~ → **FREE** (100% off)"
@@ -85,7 +86,8 @@ def epic_embed(game: EpicFreeGame) -> discord.Embed:
     embed = discord.Embed(
         title=truncate(game.title, 256), url=game.store_url, description="\n".join(lines), color=EPIC_COLOR
     )
-    embed.set_author(name=f"{EPIC_LABEL} · {'FREE NOW' if current else 'FREE NEXT'}")
+    if show_source:
+        embed.set_author(name=f"{EPIC_LABEL} · {'FREE NOW' if current else 'FREE NEXT'}")
     kind = OFFER_TYPES.get(game.offer_type, game.offer_type.replace("_", " ").title())
     if kind:
         embed.add_field(name="Type", value=kind, inline=True)
@@ -125,7 +127,7 @@ def _deal_price_text(deal: Deal, show_usd_reference: bool) -> str:
     return text
 
 
-def deal_embed(deal: Deal, show_usd_reference: bool = True, compact: bool = True) -> discord.Embed:
+def deal_embed(deal: Deal, show_usd_reference: bool = True, compact: bool = True, show_source: bool = True) -> discord.Embed:
     """A deal card: price first, store in the header, small thumbnail (big image if compact=False)."""
     details = []
     if deal.is_verified_inr and deal.is_store_low:
@@ -137,7 +139,8 @@ def deal_embed(deal: Deal, show_usd_reference: bool = True, compact: bool = True
         description += "\n" + " · ".join(details)
 
     embed = discord.Embed(title=truncate(deal.title, 256), url=deal.url, description=description, color=DEALS_COLOR)
-    embed.set_author(name=f"{DEAL_ICON} {deal.shop_name.upper()} DEAL")
+    if show_source:
+        embed.set_author(name=f"{DEAL_ICON} {deal.shop_name.upper()} DEAL")
     if deal.image_url:
         if compact:
             embed.set_thumbnail(url=deal.image_url)
@@ -246,6 +249,7 @@ def gamepass_embeds(
     title: str | None = None,
     description: str | None = None,
     artwork: dict[str, str] | None = None,
+    show_source: bool = True,
 ) -> list[discord.Embed]:
     """A header card, then one card per game with its cover art (``artwork``: normalised title -> url).
 
@@ -259,7 +263,8 @@ def gamepass_embeds(
         description=description or "Confirmed by the official Xbox Wire announcement.",
         color=GAMEPASS_COLOR,
     )
-    header.set_author(name=f"{GAMEPASS_LABEL} · {label}")
+    if show_source:
+        header.set_author(name=f"{GAMEPASS_LABEL} · {label}")
     artwork = artwork or {}
     cards = [game_card(e, category, article_url, artwork.get(normalize_title(e.title))) for e in entries]
     embeds = [header, *cards]
@@ -268,7 +273,9 @@ def gamepass_embeds(
     return embeds
 
 
-def gamepass_notification(kind: str, payloads: list[dict[str, Any]], artwork: dict[str, str] | None = None) -> list[discord.Embed]:
+def gamepass_notification(
+    kind: str, payloads: list[dict[str, Any]], artwork: dict[str, str] | None = None, show_source: bool = True
+) -> list[discord.Embed]:
     """Combine queued Game Pass notifications of one group into embeds."""
     from gamebot.models import entry_from_dict
 
@@ -282,11 +289,13 @@ def gamepass_notification(kind: str, payloads: list[dict[str, Any]], artwork: di
         description = "Released on Game Pass today, per the official dates in the Xbox Wire announcement."
     elif category == "leaving":
         description = "Officially announced as leaving the Game Pass library. Play them while you can."
-    return gamepass_embeds(category, entries, article, title=title, description=description, artwork=artwork)
+    return gamepass_embeds(
+        category, entries, article, title=title, description=description, artwork=artwork, show_source=show_source
+    )
 
 
 def leaving_reminder_embeds(
-    payload: dict[str, Any], today: date | None = None, artwork: dict[str, str] | None = None
+    payload: dict[str, Any], today: date | None = None, artwork: dict[str, str] | None = None, show_source: bool = True
 ) -> list[discord.Embed]:
     """Departure reminder. Pass ``today`` so the wording matches the day it is actually posted."""
     from gamebot.models import entry_from_dict
@@ -304,6 +313,7 @@ def leaving_reminder_embeds(
         title=f"⏰ Last chance: leaving {when}",
         description=f"These games leave the Game Pass library on **{fmt_date(payload['leave_date'])}**.",
         artwork=artwork,
+        show_source=show_source,
     )
 
 

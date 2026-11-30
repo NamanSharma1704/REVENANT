@@ -88,8 +88,10 @@ def test_gamepass_embeds_chunk_large_lists_within_limits():
 
     payloads = [{"entry": e.__dict__ | {"date": "2026-11-30"}, "article": {"title": "Wave", "url": "https://news.xbox.com/x"}} for e in entries]
     messages = build_messages("gp_leaving", payloads, _SETTINGS)
-    assert [len(m) for m in messages] == [10, 10, 10, 1]
-    assert all(sum(len(e) for e in m) <= 6000 for m in messages)
+    assert [len(m.embeds) for m in messages] == [10, 10, 10, 1]
+    assert all(sum(len(e) for e in m.embeds) + len(m.content or "") <= 6000 for m in messages)
+    assert messages[0].content == "## 🎮 Xbox Game Pass · Leaving soon"
+    assert all(m.content is None for m in messages[1:])  # heading only once
 
 
 def test_leaving_reminder_wording():
@@ -147,3 +149,38 @@ def test_coming_soon_post_has_a_cover_per_game():
     assert header.author.name == "🎮 XBOX GAME PASS · COMING SOON"
     assert hela.thumbnail.url == "https://img/hela.jpg"
     assert unknown.thumbnail.url is None  # no picture rather than a wrong one
+
+
+
+def _deal_payload(title, shop="Steam"):
+    from gamebot.models import to_jsonable
+
+    deal = _deal("INR")
+    return to_jsonable(Deal(**{**deal.__dict__, "title": title, "shop_name": shop}))
+
+
+def test_automatic_posts_have_a_big_heading_and_no_small_card_header():
+    from gamebot.discord_ui.notifier import build_messages
+    from gamebot.models import to_jsonable
+
+    now = datetime(2026, 11, 30, 14, tzinfo=timezone.utc)
+    game = next(g for g in parse_free_games(fixture_json("epic_free_games.json"), now) if g.status == "current")
+    [epic] = build_messages("epic_current", [to_jsonable(game)], _SETTINGS)
+    assert epic.content == "## 🎁 Epic Games · Free now"
+    assert epic.embeds[0].author.name is None  # the heading already says it
+
+    [deals] = build_messages("deal", [_deal_payload("A"), _deal_payload("B")], _SETTINGS)
+    assert deals.content == "## 🏷️ Steam deals" and len(deals.embeds) == 2
+    assert all(e.author.name is None for e in deals.embeds)
+
+    [mixed] = build_messages("deal", [_deal_payload("A"), _deal_payload("B", shop="Epic Game Store")], _SETTINGS)
+    assert mixed.content == "## 🏷️ Game deals"
+    assert {e.author.name for e in mixed.embeds} == {"🏷️ STEAM DEAL", "🏷️ EPIC GAME STORE DEAL"}
+
+    [single] = build_messages("deal", [_deal_payload("A")], _SETTINGS)
+    assert single.content == "## 🏷️ Steam deal"
+
+
+def test_command_replies_keep_their_small_source_line():
+    # /epic and /deals replies have no heading above them, so the card names its source.
+    assert E.deal_embed(_deal("INR")).author.name == "🏷️ STEAM DEAL"

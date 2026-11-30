@@ -36,7 +36,8 @@ class EpicService:
                     continue
                 # One "coming soon" post and one "free now" post per giveaway, never more.
                 kind = "epic_current" if game.status == "current" else "epic_upcoming"
-                if await self.repo.enqueue(kind, game.promo_key, game, now):
+                # Games going free on the same day share one post (one heading).
+                if await self.repo.enqueue(kind, game.promo_key, game, now, group_key=f"{kind}|{game.start.date()}"):
                     result.new += 1
         hidden = sum(1 for g in games if not self._visible(g))
         if hidden:
