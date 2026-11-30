@@ -84,19 +84,34 @@ pip install -r requirements-dev.txt
 python -m gamebot
 ```
 
-### 4c. Deploy on Render (always on)
+### 4c. Deploy on Render's free plan
 
-The repository includes a [render.yaml](render.yaml) Blueprint that runs the bot as a **Background Worker** with a 1 GB **persistent disk** for the database, in the Singapore region (closest to India).
+[render.yaml](render.yaml) is a Blueprint for Render's **free** plan, in the Singapore region (closest to India). The free plan has three limits that would normally break a Discord bot; the bot handles each one:
 
-This needs a paid Render plan: background workers and persistent disks are not available on the free plan. The free plan's web services sleep after 15 minutes without web traffic, and its files are wiped on every restart, so the bot would keep going offline and forgetting its setup.
+| Free-plan limit | What the bot does |
+| :--- | :--- |
+| Only web services are free | Serves a health page at `/healthz` on `$PORT`; Render watches it and restarts the bot if it stays unhealthy for a minute |
+| The service sleeps after 15 minutes without incoming traffic (the bot's own Discord connection does not count) | `KEEP_ALIVE=true` makes it request its own public URL every 10 minutes |
+| Files, including the SQLite database, are wiped on every deploy, restart or sleep, and Render may restart free services at any time | Feed channels come from environment variables, which survive. `EPHEMERAL_STORAGE=true` makes the first sync after a restart record what already exists instead of posting it again |
 
-1. In the Render Dashboard choose **New > Blueprint** and connect this GitHub repository.
-2. Render reads `render.yaml` and asks for `DISCORD_TOKEN` and `ITAD_API_KEY`. Paste them there; they are stored by Render, not in the repository.
-3. Apply. Render builds the Dockerfile and starts the worker. Its logs should show `Logged in as ...` and one `Sync ... ok` line per source.
-4. **Stop any other copy of the bot** (for example the one on your PC). Two copies with the same token would both answer commands and both post every update.
-5. The Render copy starts with an empty database, so run `/setup channel` again for each feed.
+**Steps**
 
-Every push to `main` redeploys automatically. Because a disk is attached, Render stops the old instance before starting the new one, so there are a few seconds of downtime per deploy and never two copies at once.
+1. In Discord, turn on **Developer Mode** (User Settings > Advanced), invite the bot to your server, then right-click each channel you want a feed in and choose **Copy Channel ID**.
+2. In the Render Dashboard choose **New > Blueprint** and connect this GitHub repository.
+3. Render asks for the values marked `sync: false`: `DISCORD_TOKEN`, `ITAD_API_KEY` and the five channel IDs (`EPIC_CHANNEL_ID`, `DEALS_CHANNEL_ID`, `GP_ADDED_CHANNEL_ID`, `GP_LEAVING_CHANNEL_ID`, `GP_UPCOMING_CHANNEL_ID`). Enter `0` for a feed you don't want. Several feeds may share one channel.
+4. Apply. The logs should show `Health server listening`, `Logged in as ...`, `Applied 5 of 5 feed channel(s)` and one `Sync ... ok` line per source.
+5. **Stop any other copy of the bot**, such as the one on your PC. Two copies with the same token would both answer commands and both post every update.
+
+To change a feed's channel later, edit the variable in the service's **Environment** tab; Render restarts the bot with the new value. `/setup channel` also works, but on the free plan it is forgotten at the next restart (the bot says so when you use it).
+
+**What to expect on the free plan**
+
+* **750 free hours a month**, which covers one service running all month. Don't run other free services in the same Render workspace, or the hours run out and Render suspends them all until the next month.
+* **Short gaps.** Each deploy or restart takes the bot offline for about a minute. An update that appears and disappears entirely within that gap is missed. After a restart the bot posts only news that appears from then on.
+* **No price history across restarts.** Deal tracking starts fresh after each restart; that only affects the "lowest ever" note, which comes from IsThereAnyDeal anyway.
+* Optional extra safety: a free uptime monitor (any service that requests a URL every few minutes) pointed at `https://<your-service>.onrender.com/healthz` would wake the bot if Render ever puts it to sleep despite the keep-alive.
+
+**For fully persistent hosting**, use a paid Render Background Worker with a persistent disk instead: in `render.yaml` change `type` to `worker`, `plan` to `0.5c-512mb`, remove `healthCheckPath`, `EPHEMERAL_STORAGE` and `KEEP_ALIVE`, and add a disk (`disk: {name: revenant-data, mountPath: /data, sizeGB: 1}`). Or run `docker compose up -d` on any always-on machine.
 
 ### 5. Point the feeds at channels
 

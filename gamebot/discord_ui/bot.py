@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
+from typing import Any
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from gamebot.config import Settings
+from gamebot.config import CHANNEL_ENV_VARS, Settings
 from gamebot.db import Database, Repository
 from gamebot.discord_ui.embeds import error_embed
-from gamebot.discord_ui.notifier import Notifier
-from gamebot.http import HttpClient
+from gamebot.discord_ui.notifier import Notifier, RestartSeeder
+from gamebot.http import HttpClient, SourceError
 from gamebot.integrations.cheapshark import CheapSharkClient
 from gamebot.integrations.epic import EpicClient
 from gamebot.integrations.itad import ITADClient
@@ -23,6 +24,7 @@ from gamebot.services import SyncResult
 from gamebot.services.deals_service import DealsService
 from gamebot.services.epic_service import EpicService
 from gamebot.services.gamepass_service import GamePassService
+from gamebot.web import HealthServer
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +45,8 @@ HOST_INTERVALS = {
 }
 
 DISPATCH_INTERVAL_SECONDS = 120
+# Render's free tier sleeps after 15 minutes without inbound traffic; ping well inside that.
+KEEP_ALIVE_INTERVAL_SECONDS = 600
 
 
 def build_services(settings: Settings, web: HttpClient, repo: Repository) -> tuple[EpicService, DealsService, GamePassService]:
@@ -67,14 +71,23 @@ class GameBot(commands.Bot):
         self.web = build_http(settings)  # note: discord.Client already uses self.http
         self.epic, self.deals, self.gamepass = build_services(settings, self.web, self.repo)
         self.notifier = Notifier(self, self.repo, settings)
+        self.seeder: RestartSeeder | None = None
         self.scheduler = Scheduler(
             self.repo, after_job=self._after_job, heartbeat_file=settings.database_path.parent / "heartbeat"
         )
+        self.health = HealthServer(self._health_status, settings.port) if settings.port else None
         self.started_at = datetime.now(timezone.utc)
         self.tree.on_error = self._on_app_command_error
 
     async def setup_hook(self) -> None:
         await self.db.connect()
+        # A wiped database on ephemeral storage looks like a first start: record, don't repost.
+        fresh_database = not await self.repo.sync_statuses()
+        self.seeder = RestartSeeder(self.repo, self.notifier, self.settings.ephemeral_storage and fresh_database)
+        if self.seeder.active:
+            log.info("Ephemeral storage with a fresh database: first syncs will record existing updates silently")
+        if self.health:
+            await self.health.start()  # hosts like Render need the port open quickly
         for extension in COGS:
             await self.load_extension(extension)
         await self._sync_commands()
@@ -86,7 +99,66 @@ class GameBot(commands.Bot):
         self.scheduler.add(
             "dispatch", DISPATCH_INTERVAL_SECONDS, self._dispatch_job, initial_delay=60, record_status=False
         )
+        if s.keep_alive_url:
+            self.scheduler.add(
+                "keepalive", KEEP_ALIVE_INTERVAL_SECONDS, self._keep_alive, initial_delay=60, record_status=False
+            )
         self.scheduler.start()
+
+    async def _health_status(self) -> tuple[bool, dict[str, Any]]:
+        connected = self.is_ready() and not self.is_closed()
+        statuses = await self.repo.sync_statuses()
+        payload = {
+            "status": "ok" if connected else "starting",
+            "discord_connected": connected,
+            "servers": len(self.guilds),
+            "syncs": {
+                name: {"last_success": row["last_success_at"], "consecutive_failures": row["consecutive_failures"]}
+                for name, row in statuses.items()
+            },
+        }
+        return connected, payload
+
+    async def _keep_alive(self) -> None:
+        """Request our own public URL so the host sees inbound traffic and does not sleep."""
+        try:
+            await self.web.get_text(f"{self.settings.keep_alive_url}/")
+        except SourceError as exc:
+            log.warning("Keep-alive ping failed: %s", exc)
+
+    async def _apply_env_channels(self) -> None:
+        """Re-apply feed channels from environment variables (they survive a wiped database)."""
+        s = self.settings
+        if not s.env_channels:
+            return
+        now = datetime.now(timezone.utc)
+        guild_ids: set[int] = set()
+        applied = 0
+        for feed, channel_id in s.env_channels.items():
+            var = CHANNEL_ENV_VARS[feed]
+            try:
+                channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+            except (discord.NotFound, discord.Forbidden):
+                log.error("%s=%s: channel not found, or the bot is not in that server", var, channel_id)
+                continue
+            except discord.HTTPException as exc:
+                log.warning("%s=%s: could not look up the channel (%s)", var, channel_id, exc)
+                continue
+            guild = getattr(channel, "guild", None)
+            if guild is None or not isinstance(channel, discord.abc.Messageable):
+                log.error("%s=%s is not a server text channel", var, channel_id)
+                continue
+            perms = channel.permissions_for(guild.me)
+            missing = [p.replace("_", " ") for p in ("view_channel", "send_messages", "embed_links") if not getattr(perms, p)]
+            if missing:
+                log.warning("%s: the bot is missing %s in #%s", var, ", ".join(missing), getattr(channel, "name", channel_id))
+            await self.repo.set_guild_channel(guild.id, feed, channel_id, now)
+            guild_ids.add(guild.id)
+            applied += 1
+        if s.env_leaving_reminders is not None:
+            for guild_id in guild_ids:
+                await self.repo.set_guild_reminders(guild_id, s.env_leaving_reminders, now)
+        log.info("Applied %d of %d feed channel(s) from environment variables", applied, len(s.env_channels))
 
     async def _sync_commands(self) -> None:
         if self.settings.dev_guild_id:
@@ -104,13 +176,18 @@ class GameBot(commands.Bot):
         return None
 
     async def _after_job(self, name: str, result: SyncResult | None) -> None:
-        if name == "dispatch" or result is None or result.new == 0:
+        if name in ("dispatch", "keepalive"):
+            return
+        if self.seeder and await self.seeder.after_sync(name, succeeded=result is not None):
+            return  # silent seeding run after a wiped database
+        if result is None or result.new == 0:
             return
         await self.wait_until_ready()
         await self.notifier.dispatch_pending()
 
     async def on_ready(self) -> None:
         log.info("Logged in as %s (%s) in %d guild(s)", self.user, getattr(self.user, "id", "?"), len(self.guilds))
+        await self._apply_env_channels()
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         await self.repo.delete_guild(guild.id)
@@ -135,6 +212,8 @@ class GameBot(commands.Bot):
             pass
 
     async def close(self) -> None:
+        if self.health:
+            await self.health.stop()
         await self.scheduler.stop()
         await self.web.close()
         await self.db.close()

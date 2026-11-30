@@ -7,7 +7,7 @@ sensible, documented defaults.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -99,9 +99,47 @@ class Settings:
     # Game Pass
     gamepass_notify_max_age_hours: int = 72
 
+    # Hosting. Needed for hosts like Render's free tier (see README).
+    port: int | None = None  # serve /healthz on this port when set (Render sets PORT)
+    keep_alive_url: str | None = None  # ping <url>/healthz every 10 minutes so the host does not sleep
+    ephemeral_storage: bool = False  # the database is wiped on restart: re-record silently, never repost
+    # Channels per feed from the environment (feed name -> channel id). They are
+    # re-applied at every start, so they survive a wiped database.
+    env_channels: dict[str, int] = field(default_factory=dict)
+    env_leaving_reminders: bool | None = None
+
     @property
     def itad_enabled(self) -> bool:
         return bool(self.itad_api_key)
+
+
+# Environment variable for each feed's channel (feed names match the /setup choices).
+CHANNEL_ENV_VARS = {
+    "epic": "EPIC_CHANNEL_ID",
+    "deals": "DEALS_CHANNEL_ID",
+    "gp_added": "GP_ADDED_CHANNEL_ID",
+    "gp_leaving": "GP_LEAVING_CHANNEL_ID",
+    "gp_upcoming": "GP_UPCOMING_CHANNEL_ID",
+}
+
+
+def _env_channels() -> dict[str, int]:
+    channels = {}
+    for feed, name in CHANNEL_ENV_VARS.items():
+        value = _int(name, 0, minimum=0)
+        if value:  # empty or 0 means "not set"
+            channels[feed] = value
+    return channels
+
+
+def _keep_alive_url() -> str | None:
+    if not _bool("KEEP_ALIVE", False):
+        return None
+    # Render sets RENDER_EXTERNAL_URL (e.g. https://myapp.onrender.com) on web services.
+    url = _str("KEEP_ALIVE_URL") or _str("RENDER_EXTERNAL_URL")
+    if not url:
+        raise ConfigError("KEEP_ALIVE is true but neither KEEP_ALIVE_URL nor RENDER_EXTERNAL_URL is set")
+    return url.rstrip("/")
 
 
 def load_settings(env_file: str | os.PathLike[str] | None = ".env", require_token: bool = True) -> Settings:
@@ -146,4 +184,9 @@ def load_settings(env_file: str | os.PathLike[str] | None = ".env", require_toke
         deals_post_without_inr=_bool("DEALS_POST_WITHOUT_INR", False),
         show_usd_reference=_bool("SHOW_USD_REFERENCE", True),
         gamepass_notify_max_age_hours=_int("GAMEPASS_NOTIFY_MAX_AGE_HOURS", 72, minimum=1),
+        port=_int("PORT", 0, minimum=0, maximum=65535) or None,
+        keep_alive_url=_keep_alive_url(),
+        ephemeral_storage=_bool("EPHEMERAL_STORAGE", False),
+        env_channels=_env_channels(),
+        env_leaving_reminders=_bool("LEAVING_REMINDERS", True) if _str("LEAVING_REMINDERS") else None,
     )

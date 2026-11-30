@@ -21,6 +21,8 @@ COPY gamebot ./gamebot
 # (see gamebot/container.py).
 RUN useradd --create-home --uid 10001 bot && mkdir -p /data && chown bot:bot /data
 VOLUME ["/data"]
+# Only used when PORT is set (e.g. Render web services, where PORT defaults to 10000).
+EXPOSE 10000
 
 HEALTHCHECK --interval=2m --timeout=10s --start-period=2m --retries=3 \
     CMD ["python", "-m", "gamebot", "--healthcheck"]

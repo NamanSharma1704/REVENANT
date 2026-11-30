@@ -46,6 +46,13 @@ FEED_BY_KIND = {
     "gp_leaving_reminder": "gp_leaving",
 }
 
+# sync job name -> notification kinds it produces
+KINDS_BY_SOURCE = {
+    "epic": ("epic_current", "epic_upcoming"),
+    "deals": ("deal",),
+    "xbox": ("gp_added", "gp_upcoming", "gp_leaving", "gp_leaving_reminder"),
+}
+
 
 class ChannelUnusable(Exception):
     """The configured channel exists but cannot receive messages."""
@@ -99,6 +106,7 @@ class Notifier:
         self.repo = repo
         self.settings = settings
         self._lock = asyncio.Lock()
+        self.held_kinds: set[str] = set()  # kinds not to deliver yet (see RestartSeeder)
 
     async def _channel(self, channel_id: int) -> discord.abc.Messageable:
         channel = self.client.get_channel(channel_id)
@@ -113,7 +121,7 @@ class Notifier:
         if self._lock.locked():
             return 0  # another dispatch is running; it will pick these up
         async with self._lock:
-            pending = await self.repo.pending_notifications()
+            pending = [r for r in await self.repo.pending_notifications() if r["kind"] not in self.held_kinds]
             if not pending:
                 return 0
             groups: OrderedDict[tuple[str, str], list[dict[str, Any]]] = OrderedDict()
@@ -183,3 +191,37 @@ class Notifier:
         if sent:
             log.info("Delivered %s (%d item(s)) as %d message(s)", kind, len(ids), sent)
         return sent
+
+
+class RestartSeeder:
+    """Stops a wiped database from re-posting old news (EPHEMERAL_STORAGE=true).
+
+    On hosts whose storage is wiped on every restart (Render's free tier), each
+    start looks like a first start: the bot has forgotten what it already
+    posted. When active, each source's first successful sync only records what
+    exists right now; those notifications are discarded instead of posted, and
+    the source's notifications are held until then. Later syncs post normally.
+    """
+
+    def __init__(self, repo: Repository, notifier: Notifier, active: bool) -> None:
+        self.repo = repo
+        self.notifier = notifier
+        self.waiting: set[str] = set(KINDS_BY_SOURCE) if active else set()
+        notifier.held_kinds |= {kind for source in self.waiting for kind in KINDS_BY_SOURCE[source]}
+
+    @property
+    def active(self) -> bool:
+        return bool(self.waiting)
+
+    async def after_sync(self, source: str, succeeded: bool, now: datetime | None = None) -> bool:
+        """Call after every sync. Returns True if this run was the silent seeding run."""
+        if source not in self.waiting:
+            return False
+        if not succeeded:
+            return True  # still unseeded; keep holding until a sync succeeds
+        kinds = KINDS_BY_SOURCE[source]
+        dropped = await self.repo.discard_pending(kinds, now or datetime.now(timezone.utc))
+        self.waiting.discard(source)
+        self.notifier.held_kinds -= set(kinds)
+        log.info("Fresh database: recorded %d existing %s update(s) without posting them", dropped, source)
+        return True

@@ -207,6 +207,16 @@ class Repository:
                 f"UPDATE notifications SET attempts = attempts + 1 WHERE id IN ({marks})", notification_ids
             )
 
+    async def discard_pending(self, kinds: tuple[str, ...] | list[str], now: datetime) -> int:
+        """Mark pending notifications of these kinds as handled without sending them."""
+        if not kinds:
+            return 0
+        marks = ",".join("?" for _ in kinds)
+        return await self.db.execute(
+            f"UPDATE notifications SET dispatched_at = ? WHERE dispatched_at IS NULL AND kind IN ({marks})",
+            [ts(now), *kinds],
+        )
+
     async def notification_counts(self) -> dict[str, int]:
         row = await self.db.fetchone(
             """SELECT COUNT(*) AS total,

@@ -9,6 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from gamebot.config import CHANNEL_ENV_VARS
 from gamebot.discord_ui.embeds import INFO_COLOR, error_embed, info_embed
 
 if TYPE_CHECKING:
@@ -46,9 +47,13 @@ class Setup(commands.GroupCog, group_name="setup", group_description="Configure 
             )
             return
         await self.bot.repo.set_guild_channel(interaction.guild.id, feed.value, channel.id, datetime.now(timezone.utc))
-        await interaction.response.send_message(
-            embed=info_embed("Saved", f"**{feed.name}** will be posted in {channel.mention}."), ephemeral=True
-        )
+        message = f"**{feed.name}** will be posted in {channel.mention}."
+        if self.bot.settings.ephemeral_storage:
+            message += (
+                "\n\nThis host's storage is temporary, so this is forgotten on the next restart. "
+                f"To keep it, set `{CHANNEL_ENV_VARS[feed.value]}={channel.id}` in the host's environment settings."
+            )
+        await interaction.response.send_message(embed=info_embed("Saved", message), ephemeral=True)
 
     @app_commands.command(name="disable", description="Stop posting a feed in this server")
     @app_commands.choices(feed=FEED_CHOICES)
@@ -64,10 +69,13 @@ class Setup(commands.GroupCog, group_name="setup", group_description="Configure 
         assert interaction.guild is not None
         await self.bot.repo.set_guild_reminders(interaction.guild.id, enabled, datetime.now(timezone.utc))
         state = "on" if enabled else "off"
-        await interaction.response.send_message(
-            embed=info_embed("Saved", f"Departure reminders are now **{state}**. They post in the Game Pass leaving channel."),
-            ephemeral=True,
-        )
+        message = f"Departure reminders are now **{state}**. They post in the Game Pass leaving channel."
+        if self.bot.settings.ephemeral_storage:
+            message += (
+                "\n\nTo keep this after restarts, set "
+                f"`LEAVING_REMINDERS={str(enabled).lower()}` in the host's environment settings."
+            )
+        await interaction.response.send_message(embed=info_embed("Saved", message), ephemeral=True)
 
     @app_commands.command(name="view", description="Show this server's configuration")
     async def view(self, interaction: discord.Interaction) -> None:

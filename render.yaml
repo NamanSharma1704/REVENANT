@@ -1,37 +1,57 @@
-# Render Blueprint: runs REVENANT as an always-on Background Worker.
-# Spec: https://render.com/docs/blueprint-spec
+# Render Blueprint: runs REVENANT on Render's FREE plan.
+# Spec: https://render.com/docs/blueprint-spec   Free plan: https://render.com/docs/free
 #
 # Deploy: Render Dashboard -> New -> Blueprint -> pick this repository.
-# Render asks for DISCORD_TOKEN and ITAD_API_KEY during creation (sync: false
-# means the values are entered in the Dashboard, never stored in this file).
+# Render then asks for every value marked `sync: false` (entered in the
+# Dashboard, never stored in this file). See README "Deploy on Render".
 #
-# This needs paid compute: background workers and persistent disks are not
-# available on Render's free plan.
+# How the bot copes with the free plan's limits:
+# - Only web services are free, so the bot serves /healthz on $PORT.
+# - Free services sleep after 15 minutes without inbound traffic, and the
+#   bot's own Discord connection does not count, so KEEP_ALIVE pings the
+#   service's public URL every 10 minutes.
+# - Files are wiped on every deploy, restart or spin-down, so feed channels
+#   come from environment variables, and EPHEMERAL_STORAGE makes the first
+#   sync after a restart record existing news instead of posting it again.
+# - 750 free hours per month cover one always-on service. Do not run other
+#   free services in the same Render workspace, or the hours run out.
 
 services:
-  - type: worker
+  - type: web
     name: revenant
     runtime: docker
+    plan: free
     dockerfilePath: ./Dockerfile
-    # Smallest background worker plan, plenty for this bot.
-    plan: 0.5c-512mb
     # Closest Render region to India. Cannot be changed after creation.
     region: singapore
-    # Exactly one instance: the bot keeps its state in SQLite on the disk below.
-    # (Render also refuses to scale a service that has a disk.)
-    numInstances: 1
+    healthCheckPath: /healthz
     autoDeployTrigger: commit
-    disk:
-      name: revenant-data
-      mountPath: /data
-      sizeGB: 1
     envVars:
+      # Secrets
       - key: DISCORD_TOKEN
         sync: false
       - key: ITAD_API_KEY
         sync: false
-      - key: DATABASE_PATH
-        value: /data/gamebot.sqlite3
+      # Channel IDs (Discord: Developer Mode on, right-click a channel, Copy Channel ID).
+      # Enter 0 for a feed you do not want.
+      - key: EPIC_CHANNEL_ID
+        sync: false
+      - key: DEALS_CHANNEL_ID
+        sync: false
+      - key: GP_ADDED_CHANNEL_ID
+        sync: false
+      - key: GP_LEAVING_CHANNEL_ID
+        sync: false
+      - key: GP_UPCOMING_CHANNEL_ID
+        sync: false
+      # Free-plan behaviour (see the comments at the top)
+      - key: EPHEMERAL_STORAGE
+        value: "true"
+      - key: KEEP_ALIVE
+        value: "true"
+      - key: LEAVING_REMINDERS
+        value: "true"
+      # Settings
       - key: TIMEZONE
         value: Asia/Kolkata
       - key: DEALS_SHOPS
