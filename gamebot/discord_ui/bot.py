@@ -112,6 +112,13 @@ class GameBot(commands.Bot):
             "status": "ok" if connected else "starting",
             "discord_connected": connected,
             "servers": len(self.guilds),
+            "uptime_seconds": int((datetime.now(timezone.utc) - self.started_at).total_seconds()),
+            # Non-secret switches, so a deployment's free-plan setup can be checked from outside.
+            "mode": {
+                "ephemeral_storage": self.settings.ephemeral_storage,
+                "keep_alive": bool(self.settings.keep_alive_url),
+                "feed_channels_from_env": len(self.settings.env_channels),
+            },
             "syncs": {
                 name: {"last_success": row["last_success_at"], "consecutive_failures": row["consecutive_failures"]}
                 for name, row in statuses.items()
