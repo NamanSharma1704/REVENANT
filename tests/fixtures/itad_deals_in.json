@@ -1,0 +1,350 @@
+{
+  "_note": "Built from the documented ITAD /deals/v2 schema, with the patterns seen in live country=IN data on 30 Nov 2026: native Steam INR (whole rupees), a GOG price ITAD converted to INR at 92.40 per USD (paise), a plain USD price, a DLC, a soundtrack with no type, and a Steam INR price with paise.",
+  "nextOffset": 3,
+  "hasMore": true,
+  "list": [
+    {
+      "id": "018d937f-0001-7000-8000-000000000001",
+      "slug": "hades",
+      "title": "Hades",
+      "type": "game",
+      "mature": false,
+      "assets": {
+        "banner600": "https://assets.isthereanydeal.com/018d937f-0001/banner600.jpg",
+        "boxart": "https://assets.isthereanydeal.com/018d937f-0001/boxart.jpg"
+      },
+      "deal": {
+        "shop": {
+          "id": 61,
+          "name": "Steam"
+        },
+        "price": {
+          "amount": 274.0,
+          "amountInt": 27400,
+          "currency": "INR"
+        },
+        "regular": {
+          "amount": 1099.0,
+          "amountInt": 109900,
+          "currency": "INR"
+        },
+        "cut": 75,
+        "voucher": null,
+        "storeLow": {
+          "amount": 274.0,
+          "amountInt": 27400,
+          "currency": "INR"
+        },
+        "historyLow": {
+          "amount": 274.0,
+          "amountInt": 27400,
+          "currency": "INR"
+        },
+        "historyLow_1y": {
+          "amount": 274.0,
+          "amountInt": 27400,
+          "currency": "INR"
+        },
+        "historyLow_3m": {
+          "amount": 274.0,
+          "amountInt": 27400,
+          "currency": "INR"
+        },
+        "flag": "H",
+        "drm": [
+          {
+            "id": 61,
+            "name": "Steam"
+          }
+        ],
+        "platforms": [
+          {
+            "id": 1,
+            "name": "Windows"
+          }
+        ],
+        "timestamp": "2026-11-27T19:00:00+01:00",
+        "expiry": "2026-12-04T19:00:00+01:00",
+        "url": "https://itad.link/hades-steam/"
+      }
+    },
+    {
+      "id": "018d937f-0002-7000-8000-000000000002",
+      "slug": "disco-elysium",
+      "title": "Disco Elysium - The Final Cut",
+      "type": "game",
+      "mature": false,
+      "assets": {
+        "boxart": "https://assets.isthereanydeal.com/018d937f-0002/boxart.jpg"
+      },
+      "deal": {
+        "shop": {
+          "id": 35,
+          "name": "GOG"
+        },
+        "price": {
+          "amount": 9.99,
+          "amountInt": 999,
+          "currency": "USD"
+        },
+        "regular": {
+          "amount": 39.99,
+          "amountInt": 3999,
+          "currency": "USD"
+        },
+        "cut": 75,
+        "voucher": null,
+        "storeLow": null,
+        "historyLow": {
+          "amount": 7.99,
+          "amountInt": 799,
+          "currency": "USD"
+        },
+        "historyLow_1y": null,
+        "historyLow_3m": null,
+        "flag": null,
+        "drm": [],
+        "platforms": [
+          {
+            "id": 1,
+            "name": "Windows"
+          }
+        ],
+        "timestamp": "2026-11-26T10:00:00+01:00",
+        "expiry": null,
+        "url": "https://itad.link/disco-gog/"
+      }
+    },
+    {
+      "id": "018d937f-0003-7000-8000-000000000003",
+      "slug": "some-dlc",
+      "title": "Some Game - Soundtrack",
+      "type": "dlc",
+      "mature": false,
+      "assets": {},
+      "deal": {
+        "shop": {
+          "id": 61,
+          "name": "Steam"
+        },
+        "price": {
+          "amount": 39.0,
+          "amountInt": 3900,
+          "currency": "INR"
+        },
+        "regular": {
+          "amount": 199.0,
+          "amountInt": 19900,
+          "currency": "INR"
+        },
+        "cut": 80,
+        "voucher": null,
+        "storeLow": null,
+        "historyLow": null,
+        "historyLow_1y": null,
+        "historyLow_3m": null,
+        "flag": null,
+        "drm": [],
+        "platforms": [],
+        "timestamp": "2026-11-28T10:00:00+01:00",
+        "expiry": null,
+        "url": "https://itad.link/dlc-steam/"
+      }
+    },
+    {
+      "id": "018d937f-0004-7000-8000-000000000004",
+      "slug": "witcher-3-goty",
+      "title": "The Witcher 3 GOTY",
+      "type": "game",
+      "mature": false,
+      "assets": {
+        "banner600": "https://assets.isthereanydeal.com/018d937f-0001/banner600.jpg",
+        "boxart": "https://assets.isthereanydeal.com/018d937f-0001/boxart.jpg"
+      },
+      "deal": {
+        "shop": {
+          "id": 35,
+          "name": "GOG"
+        },
+        "price": {
+          "amount": 923.08,
+          "amountInt": 92308,
+          "currency": "INR"
+        },
+        "regular": {
+          "amount": 3695.08,
+          "amountInt": 369508,
+          "currency": "INR"
+        },
+        "cut": 75,
+        "voucher": null,
+        "storeLow": {
+          "amount": 923.08,
+          "amountInt": 92308,
+          "currency": "INR"
+        },
+        "historyLow": {
+          "amount": 274.0,
+          "amountInt": 27400,
+          "currency": "INR"
+        },
+        "historyLow_1y": {
+          "amount": 274.0,
+          "amountInt": 27400,
+          "currency": "INR"
+        },
+        "historyLow_3m": {
+          "amount": 274.0,
+          "amountInt": 27400,
+          "currency": "INR"
+        },
+        "flag": "H",
+        "drm": [
+          {
+            "id": 61,
+            "name": "Steam"
+          }
+        ],
+        "platforms": [
+          {
+            "id": 1,
+            "name": "Windows"
+          }
+        ],
+        "timestamp": "2026-11-27T19:00:00+01:00",
+        "expiry": "2026-12-04T19:00:00+01:00",
+        "url": "https://itad.link/witcher-gog/"
+      }
+    },
+    {
+      "id": "018d937f-0005-7000-8000-000000000005",
+      "slug": "rocks-ost",
+      "title": "Rocks and Rockets Soundtrack",
+      "type": null,
+      "mature": false,
+      "assets": {
+        "banner600": "https://assets.isthereanydeal.com/018d937f-0001/banner600.jpg",
+        "boxart": "https://assets.isthereanydeal.com/018d937f-0001/boxart.jpg"
+      },
+      "deal": {
+        "shop": {
+          "id": 61,
+          "name": "Steam"
+        },
+        "price": {
+          "amount": 26.0,
+          "amountInt": 2600,
+          "currency": "INR"
+        },
+        "regular": {
+          "amount": 52.0,
+          "amountInt": 5200,
+          "currency": "INR"
+        },
+        "cut": 50,
+        "voucher": null,
+        "storeLow": {
+          "amount": 274.0,
+          "amountInt": 27400,
+          "currency": "INR"
+        },
+        "historyLow": {
+          "amount": 274.0,
+          "amountInt": 27400,
+          "currency": "INR"
+        },
+        "historyLow_1y": {
+          "amount": 274.0,
+          "amountInt": 27400,
+          "currency": "INR"
+        },
+        "historyLow_3m": {
+          "amount": 274.0,
+          "amountInt": 27400,
+          "currency": "INR"
+        },
+        "flag": "H",
+        "drm": [
+          {
+            "id": 61,
+            "name": "Steam"
+          }
+        ],
+        "platforms": [
+          {
+            "id": 1,
+            "name": "Windows"
+          }
+        ],
+        "timestamp": "2026-11-27T19:00:00+01:00",
+        "expiry": "2026-12-04T19:00:00+01:00",
+        "url": "https://itad.link/ost/"
+      }
+    },
+    {
+      "id": "018d937f-0006-7000-8000-000000000006",
+      "slug": "odd-steam",
+      "title": "Odd Steam Price",
+      "type": "game",
+      "mature": false,
+      "assets": {
+        "banner600": "https://assets.isthereanydeal.com/018d937f-0001/banner600.jpg",
+        "boxart": "https://assets.isthereanydeal.com/018d937f-0001/boxart.jpg"
+      },
+      "deal": {
+        "shop": {
+          "id": 61,
+          "name": "Steam"
+        },
+        "price": {
+          "amount": 230.77,
+          "amountInt": 23077,
+          "currency": "INR"
+        },
+        "regular": {
+          "amount": 923.08,
+          "amountInt": 92308,
+          "currency": "INR"
+        },
+        "cut": 75,
+        "voucher": null,
+        "storeLow": {
+          "amount": 274.0,
+          "amountInt": 27400,
+          "currency": "INR"
+        },
+        "historyLow": {
+          "amount": 274.0,
+          "amountInt": 27400,
+          "currency": "INR"
+        },
+        "historyLow_1y": {
+          "amount": 274.0,
+          "amountInt": 27400,
+          "currency": "INR"
+        },
+        "historyLow_3m": {
+          "amount": 274.0,
+          "amountInt": 27400,
+          "currency": "INR"
+        },
+        "flag": "H",
+        "drm": [
+          {
+            "id": 61,
+            "name": "Steam"
+          }
+        ],
+        "platforms": [
+          {
+            "id": 1,
+            "name": "Windows"
+          }
+        ],
+        "timestamp": "2026-11-27T19:00:00+01:00",
+        "expiry": "2026-12-04T19:00:00+01:00",
+        "url": "https://itad.link/odd/"
+      }
+    }
+  ]
+}

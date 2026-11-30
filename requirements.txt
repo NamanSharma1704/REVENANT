@@ -1,0 +1,7 @@
+# Runtime dependencies (pinned for reproducible deploys)
+discord.py==2.7.1
+aiosqlite==0.22.1
+feedparser==6.0.14
+beautifulsoup4==4.15.0
+python-dotenv==1.2.4
+tzdata==2026.6

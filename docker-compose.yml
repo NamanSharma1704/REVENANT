@@ -1,0 +1,20 @@
+services:
+  gamebot:
+    build: .
+    image: gamebot:latest
+    container_name: gamebot
+    env_file: .env
+    environment:
+      DATABASE_PATH: /data/gamebot.sqlite3
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
+    # Exactly one instance per database. The scheduler also holds a lease in
+    # SQLite, so an accidental second instance skips jobs instead of duplicating posts.
+    deploy:
+      replicas: 1
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

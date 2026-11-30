@@ -1,0 +1,93 @@
+from datetime import date, datetime, timezone
+
+from gamebot.discord_ui import embeds as E
+from gamebot.integrations.epic import parse_free_games
+from gamebot.models import Deal, GamePassEntry, Money, PriceQuote
+from tests.conftest import fixture_json
+
+
+def _all_text(embed) -> str:
+    parts = [embed.title or "", embed.description or "", embed.footer.text or ""]
+    for field in embed.fields:
+        parts += [field.name, field.value]
+    return "\n".join(parts)
+
+
+def _deal(cur, source="itad", verified=None, price=999, regular=3999):
+    return Deal(
+        source=source, game_id="g", title="Game", shop_id="61", shop_name="Steam",
+        price=Money(price, cur), regular=Money(regular, cur), cut=75, url="https://deal",
+        regional_verified=(cur == "INR") if verified is None else verified,
+    )
+
+
+def test_inr_deal_shows_rupees():
+    text = _all_text(E.deal_embed(_deal("INR")))
+    assert "₹9.99" in text and "₹39.99" in text
+
+
+def test_usd_deal_never_shows_rupees_and_says_unavailable():
+    text = _all_text(E.deal_embed(_deal("USD", source="cheapshark")))
+    assert "₹" not in text
+    assert "Unavailable" in text
+    assert "US$9.99" in text and "not converted" in text
+
+
+def test_converted_inr_shows_no_amount_at_all():
+    text = _all_text(E.deal_embed(_deal("INR", verified=False, price=92308, regular=369508)))
+    assert "₹" not in text and "923" not in text
+    assert "currency conversion" in text
+
+
+def test_usd_reference_can_be_hidden():
+    text = _all_text(E.deal_embed(_deal("USD", source="cheapshark"), show_usd_reference=False))
+    assert "US$" not in text and "Unavailable" in text
+
+
+def test_quote_without_inr_explains_what_was_checked():
+    quote = PriceQuote(
+        title="Disco", game_id=None, image_url=None, status="unavailable",
+        usd_reference=_deal("USD", source="cheapshark"), sources_checked=["IsThereAnyDeal", "CheapShark"],
+    )
+    text = _all_text(E.quote_embed(quote))
+    assert "IsThereAnyDeal and CheapShark returned no verified Indian store price" in text
+    assert "₹" not in text
+
+
+def test_epic_embed_has_price_discount_dates_and_link():
+    now = datetime(2026, 11, 30, 14, tzinfo=timezone.utc)
+    game = next(g for g in parse_free_games(fixture_json("epic_free_games.json"), now) if g.title == "Bread and Fred")
+    embed = E.epic_embed(game)
+    text = _all_text(embed)
+    assert "~~₹539.00~~ **Free**" in text and "100% OFF" in text
+    assert "<t:" in text and embed.url == game.store_url
+    assert embed.image.url == game.image_url
+
+
+def test_gamepass_embeds_chunk_large_lists_within_limits():
+    entries = [
+        GamePassEntry("leaving", f"Game {i} " + "x" * 80, date(2026, 11, 30), "November 30", ("Cloud", "Console", "PC"))
+        for i in range(30)
+    ]
+    embeds = E.gamepass_embeds("leaving", entries, {"title": "Wave", "url": "https://news.xbox.com/x"})
+    assert len(embeds) == 3
+    assert all(len(e.fields) <= 25 and len(e) <= 6000 for e in embeds)
+    assert embeds[0].url == "https://news.xbox.com/x"
+    assert embeds[-1].footer.text.startswith("Source: Xbox Wire")
+
+
+def test_leaving_reminder_wording():
+    payload = {
+        "leave_date": "2026-12-15",
+        "days_left": 2,
+        "entries": [{"category": "leaving", "title": "Game D", "date": "2026-12-15", "platforms": ["PC"], "tiers": [], "notes": []}],
+        "article": {"title": "Wave", "url": "https://news.xbox.com/x"},
+    }
+    [embed] = E.leaving_reminder_embeds(payload)
+    assert embed.title == "Reminder: leaving Game Pass in 2 days"
+    assert "15 Dec 2026" in embed.description
+
+
+def test_date_only_values_are_plain_dates():
+    assert E.fmt_date(date(2026, 12, 1)) == "1 Dec 2026"
+    assert E.fmt_date(None) == "Date not announced"

@@ -1,0 +1,185 @@
+"""Delivers queued notifications (the outbox) to every configured guild channel.
+
+* Notifications that share a group key (e.g. all games from one Xbox post)
+  go out as a single message.
+* Each (notification, guild) delivery is recorded, so a crash mid-broadcast
+  resumes without re-posting to guilds that already got it.
+* Permanent failures (missing permissions, deleted channel) are recorded and
+  not retried; transient failures are retried on the next dispatch, up to
+  MAX_ATTEMPTS times.
+* If no server has a channel for a feed yet (typically right after the first
+  start), items wait up to WAIT_FOR_CHANNEL_HOURS for one to be configured.
+* Items that are no longer true are dropped instead of posted: an ended Epic
+  giveaway, a departure date that has passed, an expired deal.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections import OrderedDict
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+
+import aiohttp
+import discord
+
+from gamebot.config import Settings
+from gamebot.db import Repository
+from gamebot.discord_ui import embeds as E
+from gamebot.models import deal_from_dict, epic_from_dict
+
+log = logging.getLogger(__name__)
+
+MAX_ATTEMPTS = 5
+WAIT_FOR_CHANNEL_HOURS = 24
+NO_MENTIONS = discord.AllowedMentions.none()
+
+# notification kind -> guild_settings feed name
+FEED_BY_KIND = {
+    "epic_current": "epic",
+    "epic_upcoming": "epic",
+    "deal": "deals",
+    "gp_added": "gp_added",
+    "gp_upcoming": "gp_upcoming",
+    "gp_leaving": "gp_leaving",
+    "gp_leaving_reminder": "gp_leaving",
+}
+
+
+class ChannelUnusable(Exception):
+    """The configured channel exists but cannot receive messages."""
+
+
+def _entry_date(payload: dict[str, Any]) -> date | None:
+    value = (payload.get("entry") or {}).get("date")
+    return date.fromisoformat(value) if value else None
+
+
+def is_stale(kind: str, payload: dict[str, Any], now: datetime, today: date) -> bool:
+    """True when posting this notification now would state something no longer true."""
+    if kind == "epic_current":
+        return datetime.fromisoformat(payload["end"]) <= now
+    if kind == "epic_upcoming":
+        return datetime.fromisoformat(payload["start"]) <= now  # the "free now" post covers it
+    if kind == "deal":
+        expiry = payload.get("expiry")
+        return bool(expiry and datetime.fromisoformat(expiry) <= now)
+    if kind == "gp_leaving_reminder":
+        return date.fromisoformat(payload["leave_date"]) < today
+    if kind == "gp_leaving":
+        leaves = _entry_date(payload)
+        return bool(leaves and leaves < today)
+    if kind == "gp_upcoming":
+        arrives = _entry_date(payload)
+        return bool(arrives and arrives <= today)  # the "now available" post covers it
+    return False
+
+
+def build_messages(
+    kind: str, payloads: list[dict[str, Any]], settings: Settings, today: date | None = None
+) -> list[list[discord.Embed]]:
+    """Turn one notification group into Discord messages (each a list of at most 10 embeds)."""
+    if kind in ("epic_current", "epic_upcoming"):
+        embeds = [E.epic_embed(epic_from_dict(p)) for p in payloads]
+    elif kind == "deal":
+        embeds = [E.deal_embed(deal_from_dict(p), settings.show_usd_reference) for p in payloads]
+    elif kind == "gp_leaving_reminder":
+        embeds = [e for p in payloads for e in E.leaving_reminder_embeds(p, today)]
+    elif kind in ("gp_added", "gp_upcoming", "gp_leaving"):
+        embeds = E.gamepass_notification(kind, payloads)
+    else:
+        raise ValueError(f"Unknown notification kind {kind!r}")
+    return [embeds[i : i + 10] for i in range(0, len(embeds), 10)]
+
+
+class Notifier:
+    def __init__(self, client: discord.Client, repo: Repository, settings: Settings) -> None:
+        self.client = client
+        self.repo = repo
+        self.settings = settings
+        self._lock = asyncio.Lock()
+
+    async def _channel(self, channel_id: int) -> discord.abc.Messageable:
+        channel = self.client.get_channel(channel_id)
+        if channel is None:
+            channel = await self.client.fetch_channel(channel_id)
+        if not isinstance(channel, discord.abc.Messageable):
+            raise ChannelUnusable("configured channel is not a text channel")
+        return channel
+
+    async def dispatch_pending(self, now: datetime | None = None) -> int:
+        """Send everything in the outbox. Returns the number of messages sent."""
+        if self._lock.locked():
+            return 0  # another dispatch is running; it will pick these up
+        async with self._lock:
+            pending = await self.repo.pending_notifications()
+            if not pending:
+                return 0
+            groups: OrderedDict[tuple[str, str], list[dict[str, Any]]] = OrderedDict()
+            for row in pending:
+                group = row["group_key"] or f"id:{row['id']}"
+                groups.setdefault((row["kind"], group), []).append(row)
+
+            now = now or datetime.now(timezone.utc)
+            sent = 0
+            for (kind, _), rows in groups.items():
+                sent += await self._dispatch_group(kind, rows, now)
+            return sent
+
+    async def _dispatch_group(self, kind: str, rows: list[dict[str, Any]], now: datetime) -> int:
+        today = now.astimezone(self.settings.timezone).date()
+        stale = [r["id"] for r in rows if is_stale(kind, r["payload"], now, today)]
+        if stale:
+            log.info("Dropping %d stale %s notification(s) instead of posting them", len(stale), kind)
+            await self.repo.finish_notifications(stale, now, dispatched=True)
+            rows = [r for r in rows if r["id"] not in stale]
+            if not rows:
+                return 0
+
+        ids = [r["id"] for r in rows]
+        feed = FEED_BY_KIND[kind]
+        targets = await self.repo.guild_targets(feed, reminders_only=(kind == "gp_leaving_reminder"))
+        if not targets:
+            oldest = min(datetime.fromisoformat(r["created_at"]) for r in rows)
+            if now - oldest < timedelta(hours=WAIT_FOR_CHANNEL_HOURS):
+                return 0  # no channel set up yet; keep waiting
+            await self.repo.finish_notifications(ids, now, dispatched=True)
+            return 0
+
+        try:
+            messages = build_messages(kind, [r["payload"] for r in rows], self.settings, today)
+        except Exception:
+            log.exception("Could not build %s notification(s) %s; dropping", kind, ids)
+            await self.repo.finish_notifications(ids, now, dispatched=True)
+            return 0
+
+        delivered = await self.repo.delivered_guilds(ids)
+        transient_failure = False
+        sent = 0
+
+        for guild_id, channel_id in targets:
+            if all(guild_id in delivered[i] for i in ids):
+                continue
+            try:
+                channel = await self._channel(channel_id)
+                last_message = None
+                for embeds in messages:
+                    last_message = await channel.send(embeds=embeds, allowed_mentions=NO_MENTIONS)
+                    sent += 1
+                await self.repo.record_delivery(
+                    ids, guild_id, channel_id, now, message_id=last_message.id if last_message else None
+                )
+            except (discord.Forbidden, discord.NotFound, ChannelUnusable) as exc:
+                log.warning("Cannot post %s to guild %s channel %s: %s", kind, guild_id, channel_id, exc)
+                await self.repo.record_delivery(ids, guild_id, channel_id, now, error=str(exc)[:300])
+            except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                log.warning("Transient error posting %s to guild %s: %s", kind, guild_id, exc)
+                transient_failure = True
+
+        attempts = max(r["attempts"] for r in rows) + 1
+        done = not transient_failure or attempts >= MAX_ATTEMPTS
+        await self.repo.finish_notifications(ids, now, dispatched=done)
+        if sent:
+            log.info("Delivered %s (%d item(s)) as %d message(s)", kind, len(ids), sent)
+        return sent

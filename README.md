@@ -1,0 +1,184 @@
+# Game Tracker Discord Bot
+
+A lightweight Discord bot for Indian gamers that tracks:
+
+1. **Epic Games Store** giveaways (free now and free next), queried for India.
+2. **PC game deals** from IsThereAnyDeal with **verified Indian (INR) pricing**, with CheapShark as a fallback.
+3. **Xbox Game Pass** games being added, leaving and announced, parsed from official Xbox Wire posts.
+
+It posts rich embeds to channels you choose, never posts the same thing twice, reminds you 7 and 2 days before games leave Game Pass, and answers slash commands on demand.
+
+## Data accuracy rules
+
+These are enforced in code and covered by tests.
+
+* **INR is never invented, and an "INR" label is not trusted on its own.** Testing ITAD with a live key showed that for India it labels *every* price INR, but for shops without Indian pricing (GOG, Humble, Fanatical, GamesPlanet and others) it converts the USD price at a fixed rate (exactly ₹92.40 per dollar). So a price counts as an Indian store price only when it comes from a shop verified to sell natively in INR (Steam, Epic Games Store, Microsoft Store) and its regular price is whole rupees. Steam prices were cross-checked against Steam's own India store and matched exactly. For converted figures the bot shows *"unavailable"* with no amount at all. Each price carries its currency code all the way to the embed, so a USD amount cannot be rendered with a rupee sign either.
+* **CheapShark is USD-only.** Its API has no country or currency option (verified against the live API). When ITAD has no INR price, CheapShark is checked, but its price can only ever appear as a clearly labelled *"US store reference (USD, not converted)"* while the INR price is shown as **unavailable**. Set `SHOW_USD_REFERENCE=false` to hide even that.
+* **Epic "free" is computed, not assumed.** The promotions endpoint also returns ordinary 20% to 70% sales and free-to-play titles, all tagged `freegames`. A game counts as a giveaway only when an offer has `discountPercentage == 0` (Epic's field is the share of the price you still pay), and as *free now* only when the live price is also 0. Free-to-play titles are skipped unless `EPIC_INCLUDE_FREE_TO_PLAY=true`.
+* **Only explicit Game Pass news counts.** Articles must say "Game Pass" in the title or be tagged *Xbox Game Pass* by Xbox. Individual games are extracted only from "Coming to Xbox Game Pass" posts and only from recognised sections (*Available Today*, *In Case You Missed It*, *Coming Soon*, *Coming to Game Pass Essential*, *Leaving <date>*). *Game Updates*, *In-Game Benefits* and *Free Play Days* never create catalogue entries.
+* **Every notification links its source** (store page, deal link or Xbox Wire article).
+
+## Commands
+
+Discord does not allow a command to be both runnable on its own and have subcommands, so the default views are explicit subcommands (`/epic free` rather than a bare `/epic`).
+
+| Command | What it does |
+| :--- | :--- |
+| `/help` | List commands |
+| `/status` | Bot health, last successful sync, last error and next run per source |
+| `/epic free` | Games free on Epic right now |
+| `/epic upcoming` | Games that will be free next |
+| `/deals latest` | Current deals, verified INR prices first |
+| `/deals search <game>` | Best Indian price for a game across stores |
+| `/deals top <limit>` | Biggest discounts (1 to 25) |
+| `/gamepass recent` | Latest Game Pass announcements |
+| `/gamepass added` | Games added in the last 30 days |
+| `/gamepass leaving` | Announced departures, soonest first |
+| `/gamepass upcoming` | Games announced for a future date |
+| `/setup channel <feed> <channel>` | Choose where a feed posts (Manage Server) |
+| `/setup disable <feed>` | Stop a feed (Manage Server) |
+| `/setup reminders <on/off>` | 7-day and 2-day departure reminders (Manage Server) |
+| `/setup view` | Show this server's configuration |
+
+Multi-result commands are paginated with buttons. Feeds: *Epic Games freebies*, *PC game deals*, *Game Pass: games added*, *Game Pass: games leaving* (reminders go here too), *Game Pass: upcoming games*.
+
+## Setup
+
+### 1. Create the Discord application
+
+1. Go to <https://discord.com/developers/applications>, create an application, open **Bot** and click **Reset Token**. This is `DISCORD_TOKEN`.
+2. No privileged intents are needed.
+3. Invite the bot with the `bot` and `applications.commands` scopes and these permissions: View Channels, Send Messages, Embed Links (permission integer `19456`):
+
+   `https://discord.com/oauth2/authorize?client_id=YOUR_APP_ID&scope=bot+applications.commands&permissions=19456`
+
+### 2. Get an IsThereAnyDeal API key
+
+Register an app at <https://isthereanydeal.com/apps/my/> and copy its API key into `ITAD_API_KEY`. Without it the bot still runs, but deals come only from CheapShark (USD), so it can show no INR prices and auto-posts no deals.
+
+### 3. Configure
+
+```bash
+cp .env.example .env    # then edit .env
+```
+
+All settings are documented in [.env.example](.env.example). Secrets are read only from the environment.
+
+### 4a. Run with Docker (recommended)
+
+```bash
+docker compose up -d --build
+docker compose logs -f
+```
+
+The SQLite database lives in `./data` on the host. The container runs as a non-root user and has a health check based on a heartbeat file the scheduler writes every minute.
+
+### 4b. Run locally
+
+Python 3.11 or newer.
+
+```bash
+python -m venv .venv
+. .venv/bin/activate            # Windows: .venv\Scripts\activate
+pip install -r requirements-dev.txt
+python -m gamebot
+```
+
+### 5. Point the feeds at channels
+
+In your server run `/setup channel` once per feed, then `/setup view` to check. The bot verifies it can post in a channel before saving it.
+
+## Checking the sources without Discord
+
+`--dry-run` runs every integration and service once against the live APIs, using a throwaway database, and prints exactly what would be posted. It needs no Discord token.
+
+```bash
+python -m gamebot --dry-run                  # all sources
+python -m gamebot --dry-run --source deals   # just one
+python -m gamebot --dry-run --db test.sqlite3  # keep state between runs to see de-duplication
+```
+
+Use it after adding your ITAD key: the deals line reports how many deals carry verified INR prices for your `DEALS_SHOPS`.
+
+## Architecture
+
+```
+gamebot/
+  config.py            Settings from environment variables
+  http.py              Shared aiohttp client: retries, exponential backoff, Retry-After, per-host throttling
+  models.py            Money (minor units + currency), EpicFreeGame, Deal, PriceQuote, GamePass models
+  integrations/        One module per upstream API. Fetch + parse only, no DB or Discord.
+    epic.py            freeGamesPromotions (India)
+    itad.py            IsThereAnyDeal v2 (header auth, country=IN)
+    cheapshark.py      CheapShark (USD reference only)
+    xbox.py            Xbox Wire RSS + wave article parser
+  services/            Sync logic: diff against the DB, deduplicate, queue notifications
+    epic_service.py
+    deals_service.py   INR verification, CheapShark fallback, announcement rules
+    gamepass_service.py  Ingestion, upcoming-to-added promotion, departure reminders
+  db/
+    database.py        aiosqlite connection, transactions, migration runner
+    repository.py      All SQL
+    migrations/        Versioned .sql files
+  scheduler.py         One asyncio task per job, overlap lock + SQLite lease, status recording
+  discord_ui/
+    bot.py             Wires everything together
+    notifier.py        Delivers the outbox to every configured guild
+    embeds.py          Model to embed rendering
+    pagination.py      Button paginator
+    cogs/              Slash commands
+```
+
+### How an update reaches Discord
+
+```
+scheduler ──> service.sync() ──> integration (HTTP) ──> parse to models
+                   │
+                   ├── upsert state tables (games, deals, price_history, entries)
+                   └── INSERT OR IGNORE into notifications (outbox)
+                                          │
+notifier.dispatch_pending() <─────────────┘
+   ├── groups related items (e.g. all games from one Xbox post) into one message
+   ├── sends to each guild's configured channel (mentions disabled)
+   └── records each delivery in notification_deliveries
+```
+
+**De-duplication** is a `UNIQUE (kind, dedup_key)` constraint on the outbox. Keys are chosen per source:
+
+* Epic: offer id plus promotion start, so one game can be announced again in a later giveaway, and a giveaway gets at most one "coming soon" and one "free now" post.
+* Deals: announced again only if the price drops below the last announced price, or after `DEALS_REANNOUNCE_DAYS`.
+* Game Pass: a game counts as already known if the same normalised title is in the same category within 45 days, so the same game listed in two posts is posted once. Recent posts are rescanned each sync so edits are picked up, and moved release dates are followed.
+
+**Reliability**
+
+* Each source runs in its own task; one failing never blocks the others or slash commands. HTML and RSS parsing runs in a worker thread.
+* HTTP retries network errors, timeouts, 429 and 5xx with exponential backoff and jitter, honouring `Retry-After`. Other 4xx errors fail fast.
+* Requests to each host are spaced out (ITAD at most 2.5 per second against a documented limit of 1000 per 5 minutes).
+* A job never overlaps itself: an in-process lock plus a 15-minute lease row in SQLite, so even two processes sharing one database will not run the same job at once.
+* Delivery is crash-safe: a restart resumes undelivered notifications and skips guilds that already got them. Missing permissions or deleted channels are recorded and not retried; transient Discord errors are retried up to 5 times.
+* Every sync records its duration, result or error and consecutive failures, shown in `/status`.
+
+**First start** does not flood channels with old news: Game Pass posts older than `GAMEPASS_NOTIFY_MAX_AGE_HOURS` are stored silently, but their future dates still produce "now available" posts and departure reminders. Current Epic giveaways are announced immediately.
+
+## Database and migrations
+
+SQLite in WAL mode. Migrations in `gamebot/db/migrations/NNNN_name.sql` run automatically at startup, each in its own transaction, tracked with `PRAGMA user_version`. To change the schema, add the next numbered file; never edit an applied one.
+
+Tables: `guild_settings`, `epic_giveaways`, `deals`, `price_history`, `gamepass_articles`, `gamepass_entries`, `notifications`, `notification_deliveries`, `sync_status`, `job_locks`.
+
+Back up by copying `data/gamebot.sqlite3` while the bot is stopped, or with `sqlite3 data/gamebot.sqlite3 ".backup backup.sqlite3"` while it runs.
+
+## Tests
+
+```bash
+pytest
+```
+
+The suite runs offline. Parsers are tested against real responses captured from the live APIs on 30 Nov 2026 (`tests/fixtures/`), including four Game Pass wave posts with different layouts. The ITAD fixture follows ITAD's documented schema and reproduces the cases seen in live India data (native Steam INR, a GOG price converted to "INR", untyped soundtracks). Services are tested with fake clients and an in-memory database; the HTTP client against a local test server; delivery with fake Discord channels.
+
+## Known limitations
+
+* **The list of INR-native shops is maintained by hand** (`NATIVE_INR_SHOPS` in `gamebot/integrations/itad.py`). It was derived from live data on 30 Nov 2026. If another store launches real Indian pricing, add its ITAD shop ID there after checking that its INR to USD ratios vary per game instead of sitting on one exchange rate. Until then, that store's prices show as unavailable, which is the safe failure.
+* **Deals are ordered by ITAD's `rank` sort** (most popular games first). It is accepted by the API but not in ITAD's documented examples, so if ITAD ever rejects it the bot logs a warning and falls back to the default order. Set `DEALS_SORT=default` to opt out.
+* **The Game Pass parser depends on Xbox Wire's article layout**, which has been stable from July to November 2026. If Xbox changes it, posts will still appear under `/gamepass recent` but individual games may not be extracted until the parser is updated. `/status` and the logs show the number of catalogue posts found.
+* Game Pass dates come without a year or time; the year is inferred from the post date and the day is evaluated in `TIMEZONE`.
