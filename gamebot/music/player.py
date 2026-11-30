@@ -16,7 +16,7 @@ import discord
 
 from gamebot.discord_ui.pagination import send_pages
 from gamebot.http import HttpClient, SourceError
-from gamebot.music.audio import check_playback, ffmpeg_options, ffmpeg_path, find_stream, wait_until_ready
+from gamebot.music.audio import YOUTUBE, check_playback, ffmpeg_options, ffmpeg_path, find_stream, wait_until_ready
 from gamebot.music.models import Stream, Track
 from gamebot.music.queue import MusicQueue
 from gamebot.music.sources import MusicResolver, spotify_track_artwork
@@ -452,7 +452,8 @@ class MusicManager:
             "self_test": self.self_test,
             "last_problem": self.last_problem,
             "youtube_fallbacks": self.youtube_fallbacks,
-            "last_youtube_error": self.last_youtube_error,
+            "last_youtube_error": self.last_youtube_error or without_ids(YOUTUBE.last_error),
+            "youtube": YOUTUBE.health(),
             "sessions": [player.diagnostics() for player in self.players.values()],
             "voice_log": list(self.voice_log.lines),
         }

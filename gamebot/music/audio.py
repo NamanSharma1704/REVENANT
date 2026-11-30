@@ -3,27 +3,115 @@
 Tracks from Spotify, Apple Music, Deezer or Tidal carry no audio. Their song
 is looked up on YouTube and the best match is chosen by comparing durations
 and title words, so "live", "cover", "slowed" and similar versions are only
-picked when the original title asks for them. If YouTube refuses (it often
-blocks cloud servers with a "confirm you're not a bot" page), SoundCloud is
-tried, skipping its 30-second previews of label-only tracks.
+picked when the original title asks for them.
+
+YouTube often refuses cloud servers with a "confirm you're not a bot" page.
+When it does, yt-dlp is asked to pose as other YouTube apps (iOS, TV, mobile
+web) that may be checked less strictly. If every app is refused, YouTube is skipped for
+15 minutes and songs come from SoundCloud, skipping its 30-second previews
+of label-only tracks. YouTube links are then matched on SoundCloud by title.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import os
+import re
 import shlex
 import shutil
 import time
 import unicodedata
 from typing import Any
+from urllib.parse import urlsplit
 
 from gamebot.http import SourceError
 from gamebot.music.models import Stream, Track
-from gamebot.music.ytdl import ytdl_extract
+from gamebot.music.ytdl import BotCheckError, ytdl_extract
 
 log = logging.getLogger(__name__)
+
+# Other YouTube apps yt-dlp can pose as, tried in turn when YouTube answers "confirm you're not a bot".
+# Checked on 30 Nov 2026 (yt-dlp 2026.11.23): each gives audio FFmpeg can play. ios_producer has
+# audio-only streams; the others give 360p video whose sound is used. "tv" failed outright,
+# android_vr links were refused (403) and web_embedded/web_safari only offered heavy 1080p streams.
+RETRY_CLIENTS: tuple[tuple[str, ...], ...] = (("ios_producer",), ("tv_simply",), ("mweb",))
+# When every app is refused, skip YouTube for a while: songs start faster and the block isn't deepened.
+YOUTUBE_COOLDOWN_SECONDS = 15 * 60
+
+
+@dataclasses.dataclass
+class YouTubeAccess:
+    """How YouTube is treating this server (shown in /healthz)."""
+
+    blocked_until: float = 0.0  # time.monotonic()
+    rescued: int = 0  # songs that played only because another YouTube app was tried
+    blocks: int = 0  # times every app was refused
+    last_error: str | None = None
+
+    @property
+    def blocked(self) -> bool:
+        return time.monotonic() < self.blocked_until
+
+    def block(self, error: Exception) -> None:
+        self.blocked_until = time.monotonic() + YOUTUBE_COOLDOWN_SECONDS
+        self.blocks += 1
+        self.last_error = str(error)[:300]
+        log.warning("YouTube refused every app; using SoundCloud for %d minutes", YOUTUBE_COOLDOWN_SECONDS // 60)
+
+    def health(self) -> dict[str, Any]:
+        return {
+            "skipped_for_seconds": max(0, round(self.blocked_until - time.monotonic())),
+            "rescued_by_other_app": self.rescued,
+            "times_fully_blocked": self.blocks,
+        }
+
+
+YOUTUBE = YouTubeAccess()
+
+
+def is_youtube(url: str) -> bool:
+    host = urlsplit(url).netloc.lower().split(":")[0]
+    return host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
+
+
+async def youtube_extract(url: str, *, retry: bool = True, **kwargs: Any) -> dict[str, Any]:
+    """yt-dlp for a YouTube page or search, posing as other YouTube apps when this server is refused."""
+    if YOUTUBE.blocked:
+        raise BotCheckError("YouTube is refusing this server at the moment")
+    try:
+        return await ytdl_extract(url, **kwargs)
+    except BotCheckError as exc:
+        error = exc
+    if retry:
+        for clients in RETRY_CLIENTS:
+            try:
+                info = await ytdl_extract(url, clients=clients, **kwargs)
+            except SourceError as exc:
+                log.info("YouTube as %s also failed: %s", "+".join(clients), exc)
+                continue
+            YOUTUBE.rescued += 1
+            log.info("YouTube answered when asked as %s", "+".join(clients))
+            return info
+    YOUTUBE.block(error)
+    raise error
+
+
+# Words in video titles that are not part of the song's name.
+_TITLE_NOISE = re.compile(
+    r"[(\[][^)\]]*[)\]]"  # (Official Video), [4K]
+    r"|\b(official|music|video|lyrics?|lyrical|audio|visuali[sz]er|full song|hd|4k|mv)\b",
+    re.IGNORECASE,
+)
+
+
+def song_from_video(track: Track) -> Track:
+    """A searchable version of a YouTube video's track: "Artist - Song (Official Video)" becomes "Artist Song"."""
+    title = _TITLE_NOISE.sub(" ", track.title)
+    title = " ".join(re.sub(r"[|\-\u2013\u2014:]+", " ", title).split())  # pipes, hyphens and dashes
+    # Uploaders are often labels (not the artist), and video titles usually name the artist anyway.
+    return dataclasses.replace(track, title=title or track.title, artist=None, playable_url=None)
 
 # Versions that are usually not what someone asking for a song wants.
 UNWANTED = ("live", "cover", "remix", "karaoke", "8d", "slowed", "reverb", "sped up", "nightcore",
@@ -117,10 +205,18 @@ def _is_preview(info: dict[str, Any]) -> bool:
     return "/preview/" in (info.get("url") or "") or (0 < duration <= PREVIEW_SECONDS)
 
 
-async def _best_from_search(track: Track, prefix: str) -> dict[str, Any] | None:
-    found = await ytdl_extract(f"{prefix}5:{track.search_query}", flat=True)
+async def _audio_info(url: str) -> dict[str, Any]:
+    return await (youtube_extract(url, audio=True) if is_youtube(url) else ytdl_extract(url, audio=True))
+
+
+async def _best_from_search(track: Track, service: str) -> dict[str, Any] | None:
+    if service == "YouTube":
+        # A refused search can't be helped by posing as another app (that only changes the player request).
+        found = await youtube_extract(f"ytsearch5:{track.search_query}", flat=True, retry=False)
+    else:
+        found = await ytdl_extract(f"scsearch5:{track.search_query}", flat=True)
     candidates = [e for e in found.get("entries") or [] if e and (e.get("url") or e.get("webpage_url"))]
-    if prefix == "scsearch":
+    if service == "SoundCloud":
         candidates = [e for e in candidates if not (0 < (e.get("duration") or 0) <= PREVIEW_SECONDS)]
     candidates.sort(key=lambda e: score_candidate(track, e), reverse=True)
     return candidates[0] if candidates else None
@@ -128,18 +224,24 @@ async def _best_from_search(track: Track, prefix: str) -> dict[str, Any] | None:
 
 async def find_stream(track: Track) -> Stream:
     """Resolve a track to a fresh stream URL (call shortly before playing; URLs expire)."""
-    if track.playable_url:
-        info = await ytdl_extract(track.playable_url, audio=True)
-        return stream_from_info(info, _service(info, track.source))
-
     errors: list[str] = []
-    for prefix, service in (("ytsearch", "YouTube"), ("scsearch", "SoundCloud")):
+    services: tuple[str, ...] = ("YouTube", "SoundCloud")
+    if track.playable_url:
         try:
-            best = await _best_from_search(track, prefix)
+            info = await _audio_info(track.playable_url)
+            return stream_from_info(info, _service(info, track.source))
+        except BotCheckError as exc:
+            # A YouTube link while YouTube refuses this server: find the same song on SoundCloud.
+            errors.append(f"YouTube: {exc}")
+            track, services = song_from_video(track), ("SoundCloud",)
+
+    for service in services:
+        try:
+            best = await _best_from_search(track, service)
             if best is None:
                 errors.append(f"{service}: no match")
                 continue
-            info = await ytdl_extract(best.get("webpage_url") or best["url"], audio=True)
+            info = await _audio_info(best.get("webpage_url") or best["url"])
             if service == "SoundCloud" and _is_preview(info):
                 errors.append("SoundCloud: only a 30-second preview")
                 continue

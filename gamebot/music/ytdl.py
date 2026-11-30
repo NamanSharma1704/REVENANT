@@ -44,7 +44,7 @@ def deno_path() -> str | None:
     return str(candidate) if candidate.exists() else None
 
 
-def _options(*, flat: bool, limit: int | None, audio: bool) -> dict[str, Any]:
+def _options(*, flat: bool, limit: int | None, audio: bool, clients: tuple[str, ...] | None = None) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -65,6 +65,9 @@ def _options(*, flat: bool, limit: int | None, audio: bool) -> dict[str, Any]:
     if audio:
         opts["format"] = AUDIO_FORMAT
         opts["noplaylist"] = True
+    if clients:
+        # Which YouTube apps yt-dlp poses as (default: its own choice).
+        opts["extractor_args"] = {"youtube": {"player_client": list(clients)}}
     return opts
 
 
@@ -79,18 +82,26 @@ def _clean(message: str) -> str:
     return message.split("\n", 1)[0][:300]
 
 
-async def ytdl_extract(url: str, *, flat: bool = False, limit: int | None = None, audio: bool = False) -> dict[str, Any]:
+def is_bot_check(text: str) -> bool:
+    """YouTube refusing this server: the "not a bot" wall, or its temporary rate limit."""
+    text = text.lower()
+    return ("confirm you" in text and "bot" in text) or "rate-limited by youtube" in text
+
+
+async def ytdl_extract(
+    url: str, *, flat: bool = False, limit: int | None = None, audio: bool = False, clients: tuple[str, ...] | None = None
+) -> dict[str, Any]:
     """Run yt-dlp off the event loop. Raises SourceError (BotCheckError for YouTube's bot wall)."""
     global _slots
     if _slots is None:
         _slots = asyncio.Semaphore(MAX_PARALLEL)
-    opts = _options(flat=flat, limit=limit, audio=audio)
+    opts = _options(flat=flat, limit=limit, audio=audio, clients=clients)
     try:
         async with _slots:
             return await asyncio.to_thread(_extract, url, opts)
     except yt_dlp.utils.DownloadError as exc:
         text = str(exc)
-        if "confirm you" in text.lower() and "bot" in text.lower():
+        if is_bot_check(text):
             raise BotCheckError(_clean(text)) from exc
         raise SourceError(_clean(text)) from exc
     except Exception as exc:  # yt-dlp raises many internal types; never let one escape raw
