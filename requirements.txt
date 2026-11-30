@@ -1,7 +1,11 @@
 # Runtime dependencies (pinned for reproducible deploys)
-discord.py==2.7.1
+discord.py[voice]==2.7.1  # voice adds PyNaCl and davey (Discord's voice encryption)
 aiosqlite==0.22.1
 feedparser==6.0.14
 beautifulsoup4==4.15.0
 python-dotenv==1.2.4
 tzdata==2026.6
+
+# Music player
+yt-dlp[default]==2026.11.23  # reads YouTube, SoundCloud and most media sites
+deno==2.9.8  # JavaScript runtime yt-dlp needs for YouTube (FFmpeg comes from the Docker image)

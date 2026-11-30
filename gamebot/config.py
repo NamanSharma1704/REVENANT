@@ -98,6 +98,7 @@ class Settings:
 
     # Game Pass
     gamepass_notify_max_age_hours: int = 72
+    music_idle_minutes: int = 5  # leave the voice channel after this long with nothing playing
 
     # Hosting. Needed for hosts like Render's free tier (see README).
     port: int | None = None  # serve /healthz on this port when set (Render sets PORT)
@@ -216,6 +217,7 @@ def load_settings(env_file: str | os.PathLike[str] | None = ".env", require_toke
         deals_post_without_inr=_bool("DEALS_POST_WITHOUT_INR", False),
         show_usd_reference=_bool("SHOW_USD_REFERENCE", True),
         gamepass_notify_max_age_hours=_int("GAMEPASS_NOTIFY_MAX_AGE_HOURS", 72, minimum=1),
+        music_idle_minutes=_int("MUSIC_IDLE_MINUTES", 5, minimum=1, maximum=120),
         port=_port(),
         keep_alive_url=_keep_alive_url(),
         ephemeral_storage=_bool("EPHEMERAL_STORAGE", False),

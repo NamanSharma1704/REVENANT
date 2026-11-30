@@ -1,0 +1,97 @@
+"""yt-dlp wrapper.
+
+yt-dlp is synchronous and CPU heavy, so every call runs in a worker thread and
+never blocks Discord. YouTube needs a JavaScript runtime to solve its
+challenges; yt-dlp supports Deno 2.3+ (installed from PyPI, see requirements)
+or Node 22+.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import yt_dlp
+
+from gamebot.http import SourceError
+
+log = logging.getLogger(__name__)
+
+# Opus can be passed through to Discord without re-encoding, which matters on tiny CPUs.
+AUDIO_FORMAT = "bestaudio[acodec=opus]/bestaudio/best"
+# Solved YouTube challenges are cached here, so only the first song after a restart pays for the JS work.
+CACHE_DIR = os.environ.get("YTDL_CACHE_DIR") or str(Path(tempfile.gettempdir()) / "revenant-ytdl")
+# A tiny cloud CPU should not run many extractions at once while audio is being sent.
+MAX_PARALLEL = 2
+_slots: asyncio.Semaphore | None = None
+
+
+class BotCheckError(SourceError):
+    """YouTube asked to "confirm you're not a bot" (common from cloud server addresses)."""
+
+
+def deno_path() -> str | None:
+    found = shutil.which("deno")
+    if found:
+        return found
+    candidate = Path(sys.executable).parent / ("deno.exe" if sys.platform == "win32" else "deno")
+    return str(candidate) if candidate.exists() else None
+
+
+def _options(*, flat: bool, limit: int | None, audio: bool) -> dict[str, Any]:
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noprogress": True,
+        "socket_timeout": 15,
+        "retries": 2,
+        "extractor_retries": 1,
+        "cachedir": CACHE_DIR,
+    }
+    deno = deno_path()
+    if deno:
+        opts["js_runtimes"] = {"deno": {"path": deno}}
+    if flat:
+        opts["extract_flat"] = "in_playlist"
+    if limit:
+        opts["playlistend"] = limit
+    if audio:
+        opts["format"] = AUDIO_FORMAT
+        opts["noplaylist"] = True
+    return opts
+
+
+def _extract(url: str, opts: dict[str, Any]) -> dict[str, Any]:
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+        return ydl.sanitize_info(info) if info else {}
+
+
+def _clean(message: str) -> str:
+    message = message.replace("ERROR: ", "").strip()
+    return message.split("\n", 1)[0][:300]
+
+
+async def ytdl_extract(url: str, *, flat: bool = False, limit: int | None = None, audio: bool = False) -> dict[str, Any]:
+    """Run yt-dlp off the event loop. Raises SourceError (BotCheckError for YouTube's bot wall)."""
+    global _slots
+    if _slots is None:
+        _slots = asyncio.Semaphore(MAX_PARALLEL)
+    opts = _options(flat=flat, limit=limit, audio=audio)
+    try:
+        async with _slots:
+            return await asyncio.to_thread(_extract, url, opts)
+    except yt_dlp.utils.DownloadError as exc:
+        text = str(exc)
+        if "confirm you" in text.lower() and "bot" in text.lower():
+            raise BotCheckError(_clean(text)) from exc
+        raise SourceError(_clean(text)) from exc
+    except Exception as exc:  # yt-dlp raises many internal types; never let one escape raw
+        raise SourceError(f"{type(exc).__name__}: {_clean(str(exc))}") from exc

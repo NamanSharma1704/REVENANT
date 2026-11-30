@@ -36,6 +36,7 @@ COGS = (
     "gamebot.discord_ui.cogs.deals",
     "gamebot.discord_ui.cogs.gamepass",
     "gamebot.discord_ui.cogs.setup",
+    "gamebot.discord_ui.cogs.music",
 )
 
 # Minimum spacing between requests per host (seconds). ITAD allows 1000 per 5 minutes.
@@ -64,10 +65,23 @@ def build_http(settings: Settings) -> HttpClient:
     return HttpClient(settings.http_user_agent, host_min_interval=HOST_INTERVALS)
 
 
+def _memory_mb() -> int | None:
+    """Resident memory of the bot process (Linux only), to watch the 512 MB free-plan limit."""
+    try:
+        with open("/proc/self/status", encoding="ascii") as status:
+            for line in status:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+    except OSError:
+        return None
+    return None
+
+
 class GameBot(commands.Bot):
     def __init__(self, settings: Settings) -> None:
         intents = discord.Intents.none()
         intents.guilds = True  # slash commands need no privileged intents
+        intents.voice_states = True  # music: who is in which voice channel (not privileged)
         super().__init__(command_prefix=commands.when_mentioned, intents=intents, help_command=None)
         self.settings = settings
         self.db = Database(settings.database_path)
@@ -77,6 +91,7 @@ class GameBot(commands.Bot):
         self.settings_store = DiscordSettingsStore(self)
         self.notifier = Notifier(self, self.repo, settings, webhooks=self.settings_store)
         self.seeder: RestartSeeder | None = None
+        self.music: Any = None  # MusicManager, set by the music cog
         self.scheduler = Scheduler(
             self.repo, after_job=self._after_job, heartbeat_file=settings.database_path.parent / "heartbeat"
         )
@@ -118,6 +133,7 @@ class GameBot(commands.Bot):
             "discord_connected": connected,
             "servers": len(self.guilds),
             "uptime_seconds": int((datetime.now(timezone.utc) - self.started_at).total_seconds()),
+            "memory_mb": _memory_mb(),
             # Non-secret switches, so a deployment's free-plan setup can be checked from outside.
             "mode": {
                 "ephemeral_storage": self.settings.ephemeral_storage,
@@ -128,6 +144,7 @@ class GameBot(commands.Bot):
                 name: {"last_success": row["last_success_at"], "consecutive_failures": row["consecutive_failures"]}
                 for name, row in statuses.items()
             },
+            "music": self.music.health() if self.music else None,
         }
         return connected, payload
 

@@ -5,6 +5,7 @@ A lightweight Discord bot for Indian gamers that tracks:
 1. **Epic Games Store** giveaways (free now and free next), queried for India.
 2. **PC game deals** from IsThereAnyDeal with **verified Indian (INR) pricing**, with CheapShark as a fallback.
 3. **Xbox Game Pass** games being added, leaving and announced, parsed from official Xbox Wire posts.
+4. A **music player**: `/play` a YouTube, Spotify, Apple Music, SoundCloud, Deezer or Tidal link (or just a song name) and it plays in your voice channel, with a Now Playing card that shows the song's artwork, the playlist or album cover, a progress bar and control buttons.
 
 It posts rich embeds to channels you choose, never posts the same thing twice, reminds you 7 and 2 days before games leave Game Pass, and answers slash commands on demand.
 
@@ -42,6 +43,10 @@ Discord does not allow a command to be both runnable on its own and have subcomm
 | `/setup reminders <on/off>` | 7-day and 2-day departure reminders (Manage Server) |
 | `/setup view` | Show this server's configuration |
 | `/setup preview` | Privately preview what each kind of automatic update looks like |
+| `/play <link or song>` | Play a song, album or playlist in your voice channel (see "Music player" below) |
+| `/pause`, `/resume`, `/skip`, `/stop` | Control playback; `/stop` also clears the queue and leaves |
+| `/queue`, `/nowplaying` | See what is playing and what comes next |
+| `/loop [off/song/queue]`, `/shuffle`, `/remove <number>` | Change the queue |
 
 Automatic updates are easy to tell apart: **Epic freebies** have a gold stripe, a "🎁 EPIC GAMES" header and a big banner; **deals** have a blue stripe, a "🏷️ STEAM DEAL" header (or the store's name) and a compact card with the price first; **Xbox Game Pass** posts all have a green stripe, a "🎮 XBOX GAME PASS" header, then one card per game with a small cover (posts wait up to 10 minutes for new covers to be looked up). Every command reply is private: only the person who ran the command sees it ("Only you can see this"), so lookups never clutter a channel. The automatic updates are still posted publicly in the channel chosen with `/setup`. Multi-result commands are paginated with buttons. Feeds: *Epic Games freebies*, *PC game deals*, *Game Pass: games added*, *Game Pass: games leaving* (reminders go here too), *Game Pass: upcoming games*.
 
@@ -51,9 +56,9 @@ Automatic updates are easy to tell apart: **Epic freebies** have a gold stripe, 
 
 1. Go to <https://discord.com/developers/applications>, create an application, open **Bot** and click **Reset Token**. This is `DISCORD_TOKEN`.
 2. No privileged intents are needed.
-3. Invite the bot with the `bot` and `applications.commands` scopes and these permissions: View Channels, Send Messages, Embed Links and Manage Webhooks (permission integer `536890368`):
+3. Invite the bot with the `bot` and `applications.commands` scopes and these permissions: View Channels, Send Messages, Embed Links, Manage Webhooks, and Connect and Speak for music (permission integer `540036096`):
 
-   `https://discord.com/oauth2/authorize?client_id=YOUR_APP_ID&scope=bot+applications.commands&permissions=536890368`
+   `https://discord.com/oauth2/authorize?client_id=YOUR_APP_ID&scope=bot+applications.commands&permissions=540036096`
 
    Manage Webhooks lets the bot remember each server's `/setup` choices inside Discord and post in read-only announcement channels (see "Where settings are kept" below). The bot doesn't need Administrator.
 4. So the **Add App** button on the bot's profile works too, open **Installation** in the Developer Portal and, under **Default Install Settings > Guild Install**, add the `bot` scope next to `applications.commands` and the same four permissions. Without the `bot` scope, that button adds only the slash commands, and the bot cannot post in that server (`/setup` then explains this). **User Install** ("Add to My Apps") is optional: it lets people use the lookup commands, such as `/epic free` and `/deals search`, in DMs and other servers, but never posts feeds; `/setup` is not offered there.
@@ -89,6 +94,8 @@ python -m venv .venv
 pip install -r requirements-dev.txt
 python -m gamebot
 ```
+
+The music player needs FFmpeg. Locally it uses the copy bundled with `imageio-ffmpeg` (installed by `requirements-dev.txt`) unless `ffmpeg` is on your PATH or `FFMPEG_PATH` points to one; the Docker image installs it. Deno, the JavaScript runtime yt-dlp needs for YouTube, is installed from PyPI by `requirements.txt`.
 
 ### 4c. Deploy on Render's free plan
 
@@ -171,7 +178,14 @@ gamebot/
     notifier.py        Delivers the outbox to every configured guild
     embeds.py          Model to embed rendering
     pagination.py      Button paginator
-    cogs/              Slash commands
+    cogs/              Slash commands (music.py: /play and friends)
+  music/
+    sources.py         Links and song names to tracks with artwork (Spotify, Apple Music, Deezer, Tidal, yt-dlp sites)
+    ytdl.py            yt-dlp in a worker thread, with Deno for YouTube's challenges
+    audio.py           Finds playable audio (YouTube match by length and title, SoundCloud fallback), FFmpeg options
+    queue.py           Queue, loop modes, shuffle (no Discord code)
+    player.py          Voice connection, playback loop, Now Playing card, idle exit
+    views.py           Now Playing card, buttons, queue pages
 ```
 
 ### How an update reaches Discord
@@ -221,9 +235,29 @@ pytest
 
 The suite runs offline. Parsers are tested against real responses captured from the live APIs on 30 Nov 2026 (`tests/fixtures/`), including four Game Pass wave posts with different layouts. The ITAD fixture follows ITAD's documented schema and reproduces the cases seen in live India data (native Steam INR, a GOG price converted to "INR", untyped soundtracks). Services are tested with fake clients and an in-memory database; the HTTP client against a local test server; delivery with fake Discord channels.
 
+## Music player
+
+`/play` joins your voice channel and posts a **Now Playing card** in the channel you used it in (or the voice channel's chat if it can't post there). The card shows the song's artwork large, the playlist or album cover in the corner, the artist, a progress bar that updates every 15 seconds, what's up next, and buttons for pause, skip, stop, loop, shuffle and the queue. Only people in the bot's voice channel can use the buttons. Confirmations such as "added to queue" are private like every other command reply.
+
+| Link | What happens |
+| :--- | :--- |
+| YouTube, YouTube Music, SoundCloud, Bandcamp and most media sites | Streamed directly with yt-dlp |
+| Spotify, Apple Music, Deezer, Tidal | Title, artist, length and artwork are read from the service; the same song is then played from YouTube. These services encrypt their audio, so no bot can stream it directly |
+| Amazon Music | Refused with a message: its pages expose no song data. Type the song name instead |
+| Plain text | Searched on YouTube |
+
+Matching picks the YouTube upload whose length is closest to the original and whose title fits, and avoids live, cover, remix, slowed and similar versions unless the original title asks for them. Up to 100 songs are taken from one link and the queue holds 500. YouTube audio is passed to Discord without re-encoding, which keeps CPU use low on small hosts.
+
+YouTube links only start working about 5 seconds after they are issued, so the first song takes a few seconds to start; the next song is prepared while the current one plays. The bot leaves after `MUSIC_IDLE_MINUTES` (default 5) with nothing playing, or 2 minutes after everyone else leaves the channel.
+
+About 90 seconds after starting, the bot checks that it can find a song on YouTube and that FFmpeg can read it. The result is under `music.self_test` in `/healthz`, along with the last playback problem, so you can check a deployment without its logs.
+
 ## Known limitations
 
 * **The list of INR-native shops is maintained by hand** (`NATIVE_INR_SHOPS` in `gamebot/integrations/itad.py`). It was derived from live data on 30 Nov 2026. If another store launches real Indian pricing, add its ITAD shop ID there after checking that its INR to USD ratios vary per game instead of sitting on one exchange rate. Until then, that store's prices show as unavailable, which is the safe failure.
 * **Deals are ordered by ITAD's `rank` sort** (most popular games first). It is accepted by the API but not in ITAD's documented examples, so if ITAD ever rejects it the bot logs a warning and falls back to the default order. Set `DEALS_SORT=default` to opt out.
 * **The Game Pass parser depends on Xbox Wire's article layout**, which has been stable from July to November 2026. If Xbox changes it, posts will still appear under `/gamepass recent` but individual games may not be extracted until the parser is updated. `/status` and the logs show the number of catalogue posts found.
 * Game Pass dates come without a year or time; the year is inferred from the post date and the day is evaluated in `TIMEZONE`.
+* **YouTube sometimes blocks cloud servers** with a "confirm you're not a bot" page. The player then looks for the song on SoundCloud (skipping its 30-second previews), so most songs still play; `/healthz` shows `"youtube": "failed: ..."` when this happens.
+* **There is no volume command.** Audio is passed through without re-encoding to save CPU; each listener can set the bot's volume in Discord (right-click the bot, User Volume).
+* Spotify playlist links give the first 50 songs (the most Spotify shares without an API key).

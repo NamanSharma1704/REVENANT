@@ -40,6 +40,13 @@ HELP_SECTIONS = (
         "`/gamepass upcoming` Games announced for the future",
     ),
     (
+        "Music",
+        "`/play <link or song>` YouTube, Spotify, Apple Music, SoundCloud, Deezer and more\n"
+        "`/pause` `/resume` `/skip` `/stop` Control playback (or use the player card's buttons)\n"
+        "`/queue` `/nowplaying` See what is playing and what is next\n"
+        "`/loop` `/shuffle` `/remove` Change the queue",
+    ),
+    (
         "Server setup (Manage Server)",
         "`/setup here` Post all updates in this channel\n"
         "`/setup channel` Pick the channel for a single feed\n"

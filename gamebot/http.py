@@ -175,6 +175,16 @@ class HttpClient:
 
         raise SourceUnavailable(f"{method} {safe_url} failed after {self.max_retries + 1} attempts: {last_error!r}")
 
+    async def final_url(self, url: str) -> str:
+        """Follow redirects (short links such as spotify.link) and return where they end up."""
+        host = urlsplit(url).netloc
+        await self._throttle(host)
+        try:
+            async with self._get_session().get(url, allow_redirects=True) as resp:
+                return str(resp.url)
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            raise SourceUnavailable(f"Could not open {url.split('?', 1)[0]}: {exc!r}") from exc
+
     async def get_json(self, url: str, **kwargs: Any) -> Any:
         return await self.request("GET", url, expect="json", **kwargs)
 
