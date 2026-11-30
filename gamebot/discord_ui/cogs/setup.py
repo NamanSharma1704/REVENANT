@@ -32,7 +32,19 @@ REQUIRED_PERMISSIONS = ("view_channel", "send_messages", "embed_links")
 
 def _missing_permissions(channel: discord.abc.GuildChannel, me: discord.Member) -> list[str]:
     perms = channel.permissions_for(me)
-    return [p.replace("_", " ") for p in REQUIRED_PERMISSIONS if not getattr(perms, p)]
+    return [p.replace("_", " ").title() for p in REQUIRED_PERMISSIONS if not getattr(perms, p)]
+
+
+def _cannot_post_message(channel: discord.abc.GuildChannel, me: discord.Member, missing: list[str]) -> str:
+    """Explain what is missing and exactly how to fix it, e.g. for read-only channels."""
+    role = me.top_role.name if me.top_role and not me.top_role.is_default() else me.display_name
+    return (
+        f"I can't post in {channel.mention}: I'm missing **{', '.join(missing)}** there. "
+        "This usually means the channel is read-only for everyone.\n\n"
+        f"**To fix it:** Edit Channel > Permissions > add the **{role}** role and allow "
+        "**View Channel**, **Send Messages** and **Embed Links**. Everyone else stays read-only. "
+        "Then run this command again."
+    )
 
 
 INVITE_HINT = (
@@ -87,10 +99,7 @@ class Setup(commands.GroupCog, group_name="setup", group_description="Configure 
         assert interaction.guild is not None
         missing = _missing_permissions(channel, interaction.guild.me)
         if missing:
-            await interaction.followup.send(
-                embed=error_embed(f"I can't post in {channel.mention}. Missing permission(s): **{', '.join(missing)}**."),
-                ephemeral=True,
-            )
+            await interaction.followup.send(embed=error_embed(_cannot_post_message(channel, interaction.guild.me, missing)), ephemeral=True)
             return
         now = datetime.now(timezone.utc)
         for feed in feeds:

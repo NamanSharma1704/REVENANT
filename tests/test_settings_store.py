@@ -181,3 +181,14 @@ async def test_setup_explains_when_only_commands_were_added(settings):
 
     with_bot = SimpleNamespace(guild=SimpleNamespace(me=object()), response=Response())
     assert await Setup.interaction_check(cog, with_bot) is True
+
+
+def test_cannot_post_message_names_the_role_and_the_fix():
+    from gamebot.discord_ui.cogs.setup import _cannot_post_message
+
+    role = SimpleNamespace(name="REVENANT", is_default=lambda: False)
+    me = SimpleNamespace(top_role=role, display_name="REVENANT")
+    channel = SimpleNamespace(mention="#portal")
+    text = _cannot_post_message(channel, me, ["Send Messages", "Embed Links"])
+    assert "**Send Messages, Embed Links**" in text
+    assert "add the **REVENANT** role" in text and "Everyone else stays read-only" in text
