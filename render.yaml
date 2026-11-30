@@ -1,0 +1,40 @@
+# Render Blueprint: runs REVENANT as an always-on Background Worker.
+# Spec: https://render.com/docs/blueprint-spec
+#
+# Deploy: Render Dashboard -> New -> Blueprint -> pick this repository.
+# Render asks for DISCORD_TOKEN and ITAD_API_KEY during creation (sync: false
+# means the values are entered in the Dashboard, never stored in this file).
+#
+# This needs paid compute: background workers and persistent disks are not
+# available on Render's free plan.
+
+services:
+  - type: worker
+    name: revenant
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    # Smallest background worker plan, plenty for this bot.
+    plan: 0.5c-512mb
+    # Closest Render region to India. Cannot be changed after creation.
+    region: singapore
+    # Exactly one instance: the bot keeps its state in SQLite on the disk below.
+    # (Render also refuses to scale a service that has a disk.)
+    numInstances: 1
+    autoDeployTrigger: commit
+    disk:
+      name: revenant-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: ITAD_API_KEY
+        sync: false
+      - key: DATABASE_PATH
+        value: /data/gamebot.sqlite3
+      - key: TIMEZONE
+        value: Asia/Kolkata
+      - key: DEALS_SHOPS
+        value: "61,16,48"
+      - key: LOG_LEVEL
+        value: INFO

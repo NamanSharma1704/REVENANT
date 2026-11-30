@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from gamebot.config import ConfigError, Settings, load_settings
+from gamebot.container import drop_privileges
 
 
 def _run_bot(settings: Settings) -> int:
@@ -117,6 +118,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.healthcheck:
         return _healthcheck(settings)
+    # In Docker: take ownership of the mounted data directory, then stop being root.
+    drop_privileges(settings.database_path.parent)
     if args.dry_run:
         logging.basicConfig(level=getattr(logging, settings.log_level, logging.INFO), format="%(levelname)s %(name)s: %(message)s")
         return asyncio.run(_dry_run(settings, args.source or ["epic", "deals", "xbox"], args.db))

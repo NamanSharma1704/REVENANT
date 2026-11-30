@@ -84,6 +84,20 @@ pip install -r requirements-dev.txt
 python -m gamebot
 ```
 
+### 4c. Deploy on Render (always on)
+
+The repository includes a [render.yaml](render.yaml) Blueprint that runs the bot as a **Background Worker** with a 1 GB **persistent disk** for the database, in the Singapore region (closest to India).
+
+This needs a paid Render plan: background workers and persistent disks are not available on the free plan. The free plan's web services sleep after 15 minutes without web traffic, and its files are wiped on every restart, so the bot would keep going offline and forgetting its setup.
+
+1. In the Render Dashboard choose **New > Blueprint** and connect this GitHub repository.
+2. Render reads `render.yaml` and asks for `DISCORD_TOKEN` and `ITAD_API_KEY`. Paste them there; they are stored by Render, not in the repository.
+3. Apply. Render builds the Dockerfile and starts the worker. Its logs should show `Logged in as ...` and one `Sync ... ok` line per source.
+4. **Stop any other copy of the bot** (for example the one on your PC). Two copies with the same token would both answer commands and both post every update.
+5. The Render copy starts with an empty database, so run `/setup channel` again for each feed.
+
+Every push to `main` redeploys automatically. Because a disk is attached, Render stops the old instance before starting the new one, so there are a few seconds of downtime per deploy and never two copies at once.
+
 ### 5. Point the feeds at channels
 
 In your server run `/setup channel` once per feed, then `/setup view` to check. The bot verifies it can post in a channel before saving it.

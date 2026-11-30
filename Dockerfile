@@ -5,7 +5,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    DATABASE_PATH=/data/gamebot.sqlite3
+    DATABASE_PATH=/data/gamebot.sqlite3 \
+    GAMEBOT_RUN_AS=bot
 
 WORKDIR /app
 
@@ -14,11 +15,11 @@ RUN pip install -r requirements.txt
 
 COPY gamebot ./gamebot
 
-# Run as an unprivileged user; /data holds the SQLite database and heartbeat.
-RUN useradd --create-home --uid 10001 bot \
-    && mkdir -p /data \
-    && chown bot:bot /data
-USER bot
+# The container starts as root only so it can take ownership of the mounted
+# /data volume (Compose bind mounts and Render disks may be root-owned). The
+# bot then permanently switches to this unprivileged user before running
+# (see gamebot/container.py).
+RUN useradd --create-home --uid 10001 bot && mkdir -p /data && chown bot:bot /data
 VOLUME ["/data"]
 
 HEALTHCHECK --interval=2m --timeout=10s --start-period=2m --retries=3 \
