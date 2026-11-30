@@ -19,7 +19,7 @@ NOW = datetime(2026, 12, 1, 8, tzinfo=timezone.utc)
 # ------------------------------------------------------------------ config
 
 def _load(monkeypatch, **env):
-    for key in ("PORT", "KEEP_ALIVE", "KEEP_ALIVE_URL", "RENDER_EXTERNAL_URL", "EPHEMERAL_STORAGE",
+    for key in ("PORT", "RENDER", "KEEP_ALIVE", "KEEP_ALIVE_URL", "RENDER_EXTERNAL_URL", "EPHEMERAL_STORAGE",
                 "EPIC_CHANNEL_ID", "DEALS_CHANNEL_ID", "GP_ADDED_CHANNEL_ID", "GP_LEAVING_CHANNEL_ID",
                 "GP_UPCOMING_CHANNEL_ID", "LEAVING_REMINDERS"):
         monkeypatch.delenv(key, raising=False)
@@ -42,6 +42,21 @@ def test_hosting_settings_from_environment(monkeypatch):
 def test_hosting_defaults_change_nothing(monkeypatch):
     s = _load(monkeypatch)
     assert (s.port, s.keep_alive_url, s.ephemeral_storage, s.env_channels, s.env_leaving_reminders) == (None, None, False, {}, None)
+
+
+def test_blank_port_on_render_still_serves_health(monkeypatch):
+    # e.g. an imported .env file containing "PORT=" on Render
+    assert _load(monkeypatch, RENDER="true", PORT="").port == 10000
+    assert _load(monkeypatch, PORT="").port is None  # not on Render: no server
+
+
+def test_example_env_file_is_safe_to_import_into_render(monkeypatch, tmp_path):
+    """Importing .env.example's settings must not switch off the free-plan behaviour."""
+    from dotenv import dotenv_values
+
+    values = dotenv_values(".env.example")
+    for key in ("PORT", "KEEP_ALIVE", "KEEP_ALIVE_URL", "EPHEMERAL_STORAGE", "RENDER"):
+        assert key not in values, f"{key} must stay commented out in .env.example"
 
 
 def test_keep_alive_needs_a_url(monkeypatch):

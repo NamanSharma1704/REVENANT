@@ -132,6 +132,17 @@ def _env_channels() -> dict[str, int]:
     return channels
 
 
+def _port() -> int | None:
+    port = _int("PORT", 0, minimum=0, maximum=65535)
+    if port:
+        return port
+    # Render always expects a web service on a port (default 10000). If PORT was
+    # blanked, e.g. by importing an .env file with "PORT=", still listen there.
+    if (_str("RENDER") or "").lower() == "true":
+        return 10000
+    return None
+
+
 def _keep_alive_url() -> str | None:
     if not _bool("KEEP_ALIVE", False):
         return None
@@ -184,7 +195,7 @@ def load_settings(env_file: str | os.PathLike[str] | None = ".env", require_toke
         deals_post_without_inr=_bool("DEALS_POST_WITHOUT_INR", False),
         show_usd_reference=_bool("SHOW_USD_REFERENCE", True),
         gamepass_notify_max_age_hours=_int("GAMEPASS_NOTIFY_MAX_AGE_HOURS", 72, minimum=1),
-        port=_int("PORT", 0, minimum=0, maximum=65535) or None,
+        port=_port(),
         keep_alive_url=_keep_alive_url(),
         ephemeral_storage=_bool("EPHEMERAL_STORAGE", False),
         env_channels=_env_channels(),

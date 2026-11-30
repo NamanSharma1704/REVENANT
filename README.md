@@ -98,7 +98,7 @@ python -m gamebot
 
 1. In Discord, turn on **Developer Mode** (User Settings > Advanced), invite the bot to your server, then right-click each channel you want a feed in and choose **Copy Channel ID**.
 2. In the Render Dashboard choose **New > Blueprint** and connect this GitHub repository.
-3. Render asks for the values marked `sync: false`: `DISCORD_TOKEN`, `ITAD_API_KEY` and the five channel IDs (`EPIC_CHANNEL_ID`, `DEALS_CHANNEL_ID`, `GP_ADDED_CHANNEL_ID`, `GP_LEAVING_CHANNEL_ID`, `GP_UPCOMING_CHANNEL_ID`). Enter `0` for a feed you don't want. Several feeds may share one channel.
+3. Render asks for the values marked `sync: false`: `DISCORD_TOKEN`, `ITAD_API_KEY` and the five channel IDs (`EPIC_CHANNEL_ID`, `DEALS_CHANNEL_ID`, `GP_ADDED_CHANNEL_ID`, `GP_LEAVING_CHANNEL_ID`, `GP_UPCOMING_CHANNEL_ID`). Enter `0` for a feed you don't want. Several feeds may share one channel. Instead of typing them, you can import your `.env` file in the service's **Environment** tab; just add the five channel IDs to it first. Importing is safe: the free-plan switches (`EPHEMERAL_STORAGE`, `KEEP_ALIVE`) come from `render.yaml`, and `.env.example` keeps them commented out so an import cannot turn them off.
 4. Apply. The logs should show `Health server listening`, `Logged in as ...`, `Applied 5 of 5 feed channel(s)` and one `Sync ... ok` line per source.
 5. **Stop any other copy of the bot**, such as the one on your PC. Two copies with the same token would both answer commands and both post every update.
 
