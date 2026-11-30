@@ -33,7 +33,9 @@ services:
       - key: ITAD_API_KEY
         sync: false
       # Channel IDs (Discord: Developer Mode on, right-click a channel, Copy Channel ID).
-      # Enter 0 for a feed you do not want.
+      # Enter 0 for a feed you do not want. For several servers, separate IDs with
+      # commas, or add ALL_FEEDS_CHANNEL_IDS in the Dashboard (every feed, one
+      # channel per server).
       - key: EPIC_CHANNEL_ID
         sync: false
       - key: DEALS_CHANNEL_ID

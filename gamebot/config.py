@@ -103,9 +103,9 @@ class Settings:
     port: int | None = None  # serve /healthz on this port when set (Render sets PORT)
     keep_alive_url: str | None = None  # ping <url>/healthz every 10 minutes so the host does not sleep
     ephemeral_storage: bool = False  # the database is wiped on restart: re-record silently, never repost
-    # Channels per feed from the environment (feed name -> channel id). They are
-    # re-applied at every start, so they survive a wiped database.
-    env_channels: dict[str, int] = field(default_factory=dict)
+    # Channels per feed from the environment (feed name -> channel ids, one per
+    # server). Re-applied at every start, so they survive a wiped database.
+    env_channels: dict[str, tuple[int, ...]] = field(default_factory=dict)
     env_leaving_reminders: bool | None = None
 
     @property
@@ -123,12 +123,33 @@ CHANNEL_ENV_VARS = {
 }
 
 
-def _env_channels() -> dict[str, int]:
+# Channels that receive every feed (one per server), e.g. "111,222".
+ALL_FEEDS_ENV_VAR = "ALL_FEEDS_CHANNEL_IDS"
+
+
+def _channel_ids(name: str) -> tuple[int, ...]:
+    """Parse "111, 222" into (111, 222). Empty and 0 entries mean "not set"."""
+    raw = _str(name)
+    if raw is None:
+        return ()
+    ids = []
+    for part in raw.replace(";", ",").replace(" ", ",").split(","):
+        if not part:
+            continue
+        if not part.isdigit():
+            raise ConfigError(f"{name} must be Discord channel IDs separated by commas, got {part!r}")
+        if int(part):
+            ids.append(int(part))
+    return tuple(ids)
+
+
+def _env_channels() -> dict[str, tuple[int, ...]]:
+    everything = _channel_ids(ALL_FEEDS_ENV_VAR)
     channels = {}
     for feed, name in CHANNEL_ENV_VARS.items():
-        value = _int(name, 0, minimum=0)
-        if value:  # empty or 0 means "not set"
-            channels[feed] = value
+        ids = tuple(dict.fromkeys(everything + _channel_ids(name)))  # merged, duplicates removed
+        if ids:
+            channels[feed] = ids
     return channels
 
 

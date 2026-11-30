@@ -10,7 +10,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from gamebot.config import CHANNEL_ENV_VARS, Settings
+from gamebot.config import Settings
 from gamebot.db import Database, Repository
 from gamebot.discord_ui.embeds import error_embed
 from gamebot.discord_ui.notifier import Notifier, RestartSeeder
@@ -134,38 +134,65 @@ class GameBot(commands.Bot):
             log.warning("Keep-alive ping failed: %s", exc)
 
     async def _apply_env_channels(self) -> None:
-        """Re-apply feed channels from environment variables (they survive a wiped database)."""
+        """Re-apply feed channels from environment variables (they survive a wiped database).
+
+        Each feed may list several channels, one per server; each channel is
+        stored against the server it belongs to.
+        """
         s = self.settings
         if not s.env_channels:
             return
         now = datetime.now(timezone.utc)
-        guild_ids: set[int] = set()
-        applied = 0
-        for feed, channel_id in s.env_channels.items():
-            var = CHANNEL_ENV_VARS[feed]
-            try:
-                channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
-            except (discord.NotFound, discord.Forbidden):
-                log.error("%s=%s: channel not found, or the bot is not in that server", var, channel_id)
-                continue
-            except discord.HTTPException as exc:
-                log.warning("%s=%s: could not look up the channel (%s)", var, channel_id, exc)
-                continue
-            guild = getattr(channel, "guild", None)
-            if guild is None or not isinstance(channel, discord.abc.Messageable):
-                log.error("%s=%s is not a server text channel", var, channel_id)
-                continue
-            perms = channel.permissions_for(guild.me)
-            missing = [p.replace("_", " ") for p in ("view_channel", "send_messages", "embed_links") if not getattr(perms, p)]
-            if missing:
-                log.warning("%s: the bot is missing %s in #%s", var, ", ".join(missing), getattr(channel, "name", channel_id))
-            await self.repo.set_guild_channel(guild.id, feed, channel_id, now)
-            guild_ids.add(guild.id)
-            applied += 1
+        channels: dict[int, Any] = {}  # channel id -> resolved channel, or None if unusable
+        for channel_id in {cid for ids in s.env_channels.values() for cid in ids}:
+            channels[channel_id] = await self._resolve_env_channel(channel_id)
+
+        chosen: dict[tuple[int, str], int] = {}  # (guild id, feed) -> channel id
+        for feed, ids in s.env_channels.items():
+            for channel_id in ids:
+                channel = channels[channel_id]
+                if channel is None:
+                    continue
+                key = (channel.guild.id, feed)
+                if key in chosen and chosen[key] != channel_id:
+                    log.warning(
+                        "Server %s lists two channels for %s (%s and %s); using %s",
+                        channel.guild.name, feed, chosen[key], channel_id, channel_id,
+                    )
+                chosen[key] = channel_id
+
+        for (guild_id, feed), channel_id in chosen.items():
+            await self.repo.set_guild_channel(guild_id, feed, channel_id, now)
+        guild_ids = {guild_id for guild_id, _ in chosen}
         if s.env_leaving_reminders is not None:
             for guild_id in guild_ids:
                 await self.repo.set_guild_reminders(guild_id, s.env_leaving_reminders, now)
-        log.info("Applied %d of %d feed channel(s) from environment variables", applied, len(s.env_channels))
+        usable = sum(1 for c in channels.values() if c is not None)
+        log.info(
+            "Applied %d of %d channel(s) from environment variables across %d server(s)",
+            usable, len(channels), len(guild_ids),
+        )
+
+    async def _resolve_env_channel(self, channel_id: int) -> Any:
+        """The channel object, or None (logged) if the bot cannot post there."""
+        try:
+            channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+        except (discord.NotFound, discord.Forbidden):
+            # Normal while a server's ID is listed before the bot is invited: applied on join.
+            log.warning("Channel %s from the environment is not visible yet (is the bot in that server?)", channel_id)
+            return None
+        except discord.HTTPException as exc:
+            log.warning("Could not look up channel %s: %s", channel_id, exc)
+            return None
+        guild = getattr(channel, "guild", None)
+        if guild is None or not isinstance(channel, discord.abc.Messageable):
+            log.error("Channel %s from the environment is not a server text channel", channel_id)
+            return None
+        perms = channel.permissions_for(guild.me)
+        missing = [p.replace("_", " ") for p in ("view_channel", "send_messages", "embed_links") if not getattr(perms, p)]
+        if missing:
+            log.warning("The bot is missing %s in #%s (%s)", ", ".join(missing), getattr(channel, "name", channel_id), guild.name)
+        return channel
 
     async def _sync_commands(self) -> None:
         if self.settings.dev_guild_id:
@@ -195,6 +222,10 @@ class GameBot(commands.Bot):
     async def on_ready(self) -> None:
         log.info("Logged in as %s (%s) in %d guild(s)", self.user, getattr(self.user, "id", "?"), len(self.guilds))
         await self._apply_env_channels()
+
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        log.info("Joined server %s (%s)", guild.name, guild.id)
+        await self._apply_env_channels()  # its channel IDs may already be listed in the environment
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         await self.repo.delete_guild(guild.id)

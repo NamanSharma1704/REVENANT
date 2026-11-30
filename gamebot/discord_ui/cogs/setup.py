@@ -9,7 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from gamebot.config import CHANNEL_ENV_VARS
+from gamebot.config import ALL_FEEDS_ENV_VAR, CHANNEL_ENV_VARS
 from gamebot.discord_ui.embeds import INFO_COLOR, error_embed, info_embed
 
 if TYPE_CHECKING:
@@ -51,7 +51,9 @@ class Setup(commands.GroupCog, group_name="setup", group_description="Configure 
         if self.bot.settings.ephemeral_storage:
             message += (
                 "\n\nThis host's storage is temporary, so this is forgotten on the next restart. "
-                f"To keep it, set `{CHANNEL_ENV_VARS[feed.value]}={channel.id}` in the host's environment settings."
+                f"To keep it, add `{channel.id}` to `{ALL_FEEDS_ENV_VAR}` (every feed) or "
+                f"`{CHANNEL_ENV_VARS[feed.value]}` (this feed only) in the host's environment settings, "
+                "separated by a comma from any IDs already there."
             )
         await interaction.response.send_message(embed=info_embed("Saved", message), ephemeral=True)
 

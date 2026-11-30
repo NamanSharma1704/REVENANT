@@ -104,6 +104,20 @@ python -m gamebot
 
 To change a feed's channel later, edit the variable in the service's **Environment** tab; Render restarts the bot with the new value. `/setup channel` also works, but on the free plan it is forgotten at the next restart (the bot says so when you use it).
 
+**Adding the bot to more servers (free plan)**
+
+Every channel variable accepts several IDs separated by commas, one per server. To send all feeds of a server to one channel, use `ALL_FEEDS_CHANNEL_IDS`:
+
+```
+ALL_FEEDS_CHANNEL_IDS=1576769534608674862,<channel ID in the new server>
+```
+
+1. Invite the bot to the new server with the same invite link, and copy the ID of the channel it should post in.
+2. In Render's **Environment** tab, append that ID to `ALL_FEEDS_CHANNEL_IDS` (or to individual feed variables, such as `DEALS_CHANNEL_ID`, for per-feed channels). Save; Render restarts the bot.
+3. Run `/setup view` in the new server to confirm.
+
+The order of steps 1 and 2 doesn't matter: the bot re-applies the list whenever it joins a server. A new server receives news from then on, not past posts. `ALL_FEEDS_CHANNEL_IDS` and the per-feed variables can be combined; if one server ends up with two channels for the same feed, the bot logs a warning and uses the last one.
+
 **What to expect on the free plan**
 
 * **750 free hours a month**, which covers one service running all month. Don't run other free services in the same Render workspace, or the hours run out and Render suspends them all until the next month.

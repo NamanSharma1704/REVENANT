@@ -21,7 +21,7 @@ NOW = datetime(2026, 12, 1, 8, tzinfo=timezone.utc)
 def _load(monkeypatch, **env):
     for key in ("PORT", "RENDER", "KEEP_ALIVE", "KEEP_ALIVE_URL", "RENDER_EXTERNAL_URL", "EPHEMERAL_STORAGE",
                 "EPIC_CHANNEL_ID", "DEALS_CHANNEL_ID", "GP_ADDED_CHANNEL_ID", "GP_LEAVING_CHANNEL_ID",
-                "GP_UPCOMING_CHANNEL_ID", "LEAVING_REMINDERS"):
+                "GP_UPCOMING_CHANNEL_ID", "LEAVING_REMINDERS", "ALL_FEEDS_CHANNEL_IDS"):
         monkeypatch.delenv(key, raising=False)
     for key, value in env.items():
         monkeypatch.setenv(key, value)
@@ -35,8 +35,20 @@ def test_hosting_settings_from_environment(monkeypatch):
     assert s.port == 10000
     assert s.keep_alive_url == "https://revenant.onrender.com"
     assert s.ephemeral_storage is True
-    assert s.env_channels == {"epic": 111, "gp_leaving": 333}  # 0 and unset mean "not configured"
+    assert s.env_channels == {"epic": (111,), "gp_leaving": (333,)}  # 0 and unset mean "not configured"
     assert s.env_leaving_reminders is False
+
+
+def test_several_servers_and_all_feeds_channels(monkeypatch):
+    s = _load(monkeypatch, ALL_FEEDS_CHANNEL_IDS="111, 222", DEALS_CHANNEL_ID="333,111", EPIC_CHANNEL_ID="0")
+    assert s.env_channels["epic"] == (111, 222)
+    assert s.env_channels["deals"] == (111, 222, 333)  # merged with ALL_FEEDS, duplicate 111 dropped
+    assert set(s.env_channels) == {"epic", "deals", "gp_added", "gp_leaving", "gp_upcoming"}
+
+
+def test_bad_channel_list_is_a_config_error(monkeypatch):
+    with pytest.raises(ConfigError):
+        _load(monkeypatch, ALL_FEEDS_CHANNEL_IDS="111,#announcements")
 
 
 def test_hosting_defaults_change_nothing(monkeypatch):
@@ -151,7 +163,7 @@ class _GuildChannel(_Channel):
     def __init__(self, guild_id, allowed=True):
         super().__init__()
         self.name = "updates"
-        self.guild = SimpleNamespace(id=guild_id, me=object())
+        self.guild = SimpleNamespace(id=guild_id, name=f"server {guild_id}", me=object())
         self._allowed = allowed
 
     def permissions_for(self, member):
@@ -159,16 +171,36 @@ class _GuildChannel(_Channel):
 
 
 async def test_env_channels_are_applied_to_the_database(repo, make_settings):
-    settings = make_settings(env_channels={"epic": 111, "gp_leaving": 333, "deals": 999}, env_leaving_reminders=False)
+    settings = make_settings(env_channels={"epic": (111,), "gp_leaving": (333,), "deals": (999,)}, env_leaving_reminders=False)
     channels = {111: _GuildChannel(5), 333: _GuildChannel(5, allowed=False)}
 
     async def fetch_channel(channel_id):
         raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Channel")
 
     fake_bot = SimpleNamespace(settings=settings, repo=repo, get_channel=channels.get, fetch_channel=fetch_channel)
+    fake_bot._resolve_env_channel = lambda cid: GameBot._resolve_env_channel(fake_bot, cid)  # type: ignore[arg-type]
     await GameBot._apply_env_channels(fake_bot)  # type: ignore[arg-type]
 
     config = await repo.get_guild(5)
     assert config["epic_channel_id"] == 111 and config["gp_leaving_channel_id"] == 333
     assert config["deals_channel_id"] is None  # unknown channel is skipped, not stored
     assert config["leaving_reminders"] == 0
+
+
+async def test_env_channels_cover_several_servers(repo, make_settings):
+    # One channel per server for every feed, plus a server the bot has not joined yet.
+    ids = (111, 222, 777)
+    settings = make_settings(env_channels={feed: ids for feed in ("epic", "deals", "gp_added", "gp_leaving", "gp_upcoming")})
+    channels = {111: _GuildChannel(5), 222: _GuildChannel(6)}
+
+    async def fetch_channel(channel_id):
+        raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Access")
+
+    fake_bot = SimpleNamespace(settings=settings, repo=repo, get_channel=channels.get, fetch_channel=fetch_channel)
+    fake_bot._resolve_env_channel = lambda cid: GameBot._resolve_env_channel(fake_bot, cid)  # type: ignore[arg-type]
+    await GameBot._apply_env_channels(fake_bot)  # type: ignore[arg-type]
+
+    first, second = await repo.get_guild(5), await repo.get_guild(6)
+    assert first["epic_channel_id"] == 111 and first["gp_upcoming_channel_id"] == 111
+    assert second["epic_channel_id"] == 222 and second["deals_channel_id"] == 222
+    assert sorted(await repo.guild_targets("deals")) == [(5, 111), (6, 222)]
