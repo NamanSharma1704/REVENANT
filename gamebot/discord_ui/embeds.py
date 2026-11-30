@@ -275,22 +275,32 @@ def article_embed(row: dict[str, Any]) -> discord.Embed:
     return embed
 
 
-def entry_rows_to_pages(category: str, rows: list[dict[str, Any]], title: str, per_page: int = 8) -> list[list[discord.Embed]]:
-    """Paginate stored Game Pass entries (from the repository) for slash commands."""
+def entry_rows_to_pages(category: str, rows: list[dict[str, Any]], per_page: int = 5) -> list[list[discord.Embed]]:
+    """Paginate stored Game Pass entries for slash commands: one compact card per game.
+
+    Each card has the game's cover art as a small thumbnail when one was found
+    (see gamebot.integrations.artwork); the card title links to the official
+    Xbox Wire announcement.
+    """
     from gamebot.services.gamepass_service import entry_from_row
 
     color = _GP_STYLE[category][1]
     pages = []
     for start in range(0, len(rows), per_page):
-        embed = discord.Embed(title=title, color=color)
+        page = []
         for row in rows[start : start + per_page]:
             entry = entry_from_row(row)
-            value = _entry_line(entry, category)
-            if row.get("article_url"):
-                value = truncate(f"{value}\n[Announcement]({row['article_url']})", 1024)
-            embed.add_field(name=truncate(entry.title, 256), value=value, inline=False)
-        embed.set_footer(text="Source: Xbox Wire announcements")
-        pages.append([embed])
+            card = discord.Embed(
+                title=truncate(entry.title, 256),
+                url=row.get("article_url") or None,
+                description=_entry_line(entry, category),
+                color=color,
+            )
+            if row.get("artwork_url"):
+                card.set_thumbnail(url=row["artwork_url"])
+            page.append(card)
+        page[-1].set_footer(text="Source: Xbox Wire announcements · Titles link to the announcement")
+        pages.append(page)
     return pages
 
 

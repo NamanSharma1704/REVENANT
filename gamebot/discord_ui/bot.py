@@ -16,6 +16,7 @@ from gamebot.discord_ui.embeds import error_embed
 from gamebot.discord_ui.notifier import Notifier, RestartSeeder
 from gamebot.discord_ui.settings_store import FEED_TOKENS, DiscordSettingsStore
 from gamebot.http import HttpClient, SourceError
+from gamebot.integrations.artwork import ArtworkClient
 from gamebot.integrations.cheapshark import CheapSharkClient
 from gamebot.integrations.epic import EpicClient
 from gamebot.integrations.itad import ITADClient
@@ -43,6 +44,7 @@ HOST_INTERVALS = {
     "www.cheapshark.com": 1.0,
     "store-site-backend-static.ak.epicgames.com": 1.0,
     "news.xbox.com": 1.0,
+    "displaycatalog.mp.microsoft.com": 0.3,
 }
 
 DISPATCH_INTERVAL_SECONDS = 120
@@ -52,8 +54,9 @@ KEEP_ALIVE_INTERVAL_SECONDS = 600
 
 def build_services(settings: Settings, web: HttpClient, repo: Repository) -> tuple[EpicService, DealsService, GamePassService]:
     epic = EpicService(EpicClient(web, settings.country), repo, settings)
-    deals = DealsService(ITADClient(web, settings.itad_api_key), CheapSharkClient(web), repo, settings)
-    gamepass = GamePassService(XboxClient(web), repo, settings)
+    itad = ITADClient(web, settings.itad_api_key)
+    deals = DealsService(itad, CheapSharkClient(web), repo, settings)
+    gamepass = GamePassService(XboxClient(web), repo, settings, artwork=ArtworkClient(web, itad))
     return epic, deals, gamepass
 
 

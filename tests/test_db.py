@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from gamebot.db import Database, Repository
+from gamebot.db.database import MIGRATIONS_DIR
 
 NOW = datetime(2026, 11, 30, 14, 0, tzinfo=timezone.utc)
 
@@ -10,12 +11,13 @@ NOW = datetime(2026, 11, 30, 14, 0, tzinfo=timezone.utc)
 async def test_migrations_apply_once(tmp_path):
     path = tmp_path / "bot.sqlite3"
     db = Database(path)
+    latest = len(list(MIGRATIONS_DIR.glob("*.sql")))
     await db.connect()
-    assert await db.schema_version() == 1
+    assert await db.schema_version() == latest
     await db.close()
     db = Database(path)
     await db.connect()  # second connect must not re-run migrations
-    assert await db.schema_version() == 1
+    assert await db.schema_version() == latest
     await db.close()
 
 

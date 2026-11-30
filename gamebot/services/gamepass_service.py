@@ -10,6 +10,7 @@ from typing import Any
 
 from gamebot.config import Settings
 from gamebot.db import Repository
+from gamebot.integrations.artwork import ArtworkClient
 from gamebot.integrations.xbox import XboxClient
 from gamebot.models import GamePassArticle, GamePassEntry
 from gamebot.services import SyncResult
@@ -46,10 +47,11 @@ def entry_from_row(row: dict[str, Any]) -> GamePassEntry:
 class GamePassService:
     source = "xbox"
 
-    def __init__(self, client: XboxClient, repo: Repository, settings: Settings) -> None:
+    def __init__(self, client: XboxClient, repo: Repository, settings: Settings, artwork: ArtworkClient | None = None) -> None:
         self.client = client
         self.repo = repo
         self.settings = settings
+        self.artwork = artwork
 
     def today(self, now: datetime) -> date:
         return now.astimezone(self.settings.timezone).date()
@@ -70,7 +72,27 @@ class GamePassService:
             result.new += await self._queue_leaving_reminders(now)
         catalog = sum(1 for a in articles if a.is_catalog_update)
         result.note = f"{catalog} catalog update post(s) in feed"
+        # Outside the transaction: network lookups must not hold the database write lock.
+        found = await self.fill_artwork()
+        if found:
+            result.note += f"; artwork found for {found} game(s)"
         return result
+
+    async def fill_artwork(self, limit: int = 60) -> int:
+        """Look up cover art for games that don't have it yet. Never fails the sync."""
+        if self.artwork is None:
+            return 0
+        found = 0
+        for row in await self.repo.titles_missing_artwork(limit):
+            try:
+                url, complete = await self.artwork.find(row["title"])
+            except Exception:  # artwork is cosmetic; a bug here must not break Game Pass syncing
+                log.exception("Artwork lookup crashed for %r", row["title"])
+                continue
+            if complete or url:
+                await self.repo.set_artwork(row["norm_title"], url)
+                found += bool(url)
+        return found
 
     async def _ingest(self, article: GamePassArticle, now: datetime) -> int:
         today = self.today(now)

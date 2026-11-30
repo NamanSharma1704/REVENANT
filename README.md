@@ -17,6 +17,7 @@ These are enforced in code and covered by tests.
 * **Epic "free" is computed, not assumed.** The promotions endpoint also returns ordinary 20% to 70% sales and free-to-play titles, all tagged `freegames`. A game counts as a giveaway only when an offer has `discountPercentage == 0` (Epic's field is the share of the price you still pay), and as *free now* only when the live price is also 0. Free-to-play titles are skipped unless `EPIC_INCLUDE_FREE_TO_PLAY=true`.
 * **Only explicit Game Pass news counts.** Articles must say "Game Pass" in the title or be tagged *Xbox Game Pass* by Xbox. Individual games are extracted only from "Coming to Xbox Game Pass" posts and only from recognised sections (*Available Today*, *In Case You Missed It*, *Coming Soon*, *Coming to Game Pass Essential*, *Leaving <date>*). *Game Updates*, *In-Game Benefits* and *Free Play Days* never create catalogue entries.
 * **Every notification links its source** (store page, deal link or Xbox Wire article).
+* **Game Pass cover art** in `/gamepass` lists comes from the Microsoft Store catalog (which covers console-only games too), then IsThereAnyDeal, accepting exact title matches only, so a wrong game's picture is never shown. The Microsoft title search is not a documented public API; if it stops working, lists fall back to ITAD art or no picture.
 
 ## Commands
 
@@ -32,7 +33,7 @@ Discord does not allow a command to be both runnable on its own and have subcomm
 | `/deals search <game>` | Best Indian price for a game across stores |
 | `/deals top <limit>` | Biggest discounts (1 to 25) |
 | `/gamepass recent` | Latest Game Pass announcements |
-| `/gamepass added` | Games added in the last 30 days |
+| `/gamepass added` | Games added in the last 30 days, each with a small cover thumbnail |
 | `/gamepass leaving` | Announced departures, soonest first |
 | `/gamepass upcoming` | Games announced for a future date |
 | `/setup here [feed]` | Post all updates (or one feed) in the channel you run it in (Manage Server) |

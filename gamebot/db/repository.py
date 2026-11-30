@@ -444,7 +444,10 @@ class Repository:
             where.append("e.promoted = 0")
         order = "DESC" if newest_first else "ASC"
         rows = await self.db.fetchall(
-            f"""SELECT e.*, a.url AS article_url, a.title AS article_title, a.published_at AS article_published
+            f"""SELECT e.*, a.url AS article_url, a.title AS article_title, a.published_at AS article_published,
+                       COALESCE(e.image_url, (SELECT x.image_url FROM gamepass_entries x
+                                              WHERE x.norm_title = e.norm_title AND x.image_url IS NOT NULL
+                                              LIMIT 1)) AS artwork_url
                 FROM gamepass_entries e LEFT JOIN gamepass_articles a ON a.guid = e.article_guid
                 WHERE {" AND ".join(where)}
                 ORDER BY e.event_date IS NULL, e.event_date {order}, e.title
@@ -452,6 +455,23 @@ class Repository:
             [*params, limit],
         )
         return [dict(r) for r in rows]
+
+    async def titles_missing_artwork(self, limit: int = 60) -> list[dict[str, Any]]:
+        """Games (by normalised title) that have never had a completed artwork lookup."""
+        rows = await self.db.fetchall(
+            """SELECT norm_title, MIN(title) AS title FROM gamepass_entries
+               GROUP BY norm_title HAVING MAX(image_checked) = 0
+               ORDER BY MAX(id) DESC LIMIT ?""",
+            (limit,),
+        )
+        return [dict(r) for r in rows]
+
+    async def set_artwork(self, norm_title: str, image_url: str | None) -> None:
+        """Store a game's art on all its entries and mark the lookup done (even if nothing was found)."""
+        await self.db.execute(
+            "UPDATE gamepass_entries SET image_url = ?, image_checked = 1 WHERE norm_title = ?",
+            (image_url, norm_title),
+        )
 
     async def recent_articles(self, limit: int = 15) -> list[dict[str, Any]]:
         rows = await self.db.fetchall(

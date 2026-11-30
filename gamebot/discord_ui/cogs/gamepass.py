@@ -39,20 +39,29 @@ class GamePass(commands.GroupCog, group_name="gamepass", group_description="Xbox
     @app_commands.command(name="added", description="Games added to Game Pass in the last 30 days")
     async def added(self, interaction: discord.Interaction) -> None:
         rows = await self.bot.gamepass.added(days=30)
-        pages = entry_rows_to_pages("added", rows, "Recently added to Xbox Game Pass")
-        await send_pages(interaction, pages, empty_message=await self._empty("No Game Pass additions in the last 30 days."))
+        pages = entry_rows_to_pages("added", rows)
+        await send_pages(
+            interaction, pages, content=f"**Recently added to Xbox Game Pass** (last 30 days, {len(rows)} games)",
+            empty_message=await self._empty("No Game Pass additions in the last 30 days."),
+        )
 
     @app_commands.command(name="leaving", description="Games announced to leave Game Pass")
     async def leaving(self, interaction: discord.Interaction) -> None:
         rows = await self.bot.gamepass.leaving()
-        pages = entry_rows_to_pages("leaving", rows, "Leaving Xbox Game Pass")
-        await send_pages(interaction, pages, empty_message=await self._empty("No announced departures right now."))
+        pages = entry_rows_to_pages("leaving", rows)
+        await send_pages(
+            interaction, pages, content=f"**Leaving Xbox Game Pass** ({len(rows)} games, soonest first)",
+            empty_message=await self._empty("No announced departures right now."),
+        )
 
     @app_commands.command(name="upcoming", description="Games officially announced for Game Pass")
     async def upcoming(self, interaction: discord.Interaction) -> None:
         rows = await self.bot.gamepass.upcoming()
-        pages = entry_rows_to_pages("upcoming", rows, "Coming to Xbox Game Pass")
-        await send_pages(interaction, pages, empty_message=await self._empty("No announced upcoming additions right now."))
+        pages = entry_rows_to_pages("upcoming", rows)
+        await send_pages(
+            interaction, pages, content=f"**Coming to Xbox Game Pass** ({len(rows)} games announced)",
+            empty_message=await self._empty("No announced upcoming additions right now."),
+        )
 
 
 async def setup(bot: GameBot) -> None:
