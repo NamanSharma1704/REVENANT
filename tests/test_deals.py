@@ -21,7 +21,7 @@ def test_itad_native_steam_inr_is_verified():
     hades = deals["Hades"]
     assert hades.is_verified_inr and hades.price.format() == "₹274.00" and hades.regular.format() == "₹1,099.00"
     assert hades.is_store_low
-    assert hades.image_url.endswith("banner600.jpg")
+    assert hades.image_url.endswith("boxart.jpg")  # portrait art suits the thumbnail slot
     disco = deals["Disco Elysium - The Final Cut"]
     assert not disco.is_verified_inr and disco.price.currency == "USD"
 

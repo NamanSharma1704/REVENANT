@@ -1,9 +1,19 @@
 """Embed builders. Pure functions from models to ``discord.Embed``.
 
+Each source has one identity, so posts can be told apart at a glance in a
+busy channel, by three cues:
+
+    Epic freebies   gold stripe   "🎁 EPIC GAMES · FREE NOW"     big banner image
+    Steam deals     blue stripe   "🏷️ STEAM DEAL"                compact card, small thumbnail
+    Xbox Game Pass  green stripe  "🎮 XBOX GAME PASS · ..."      list of games
+
+The colours are distinct from each other and readable in light and dark mode;
+they are inspired by, not copied from, each store's branding.
+
 Rules applied everywhere:
 
 * Prices are formatted from their own currency code. INR is only ever shown
-  for amounts a source reported in INR.
+  for verified Indian store prices.
 * Every embed links its original source.
 * Real timestamps (Epic) use Discord's <t:..> markup so each user sees their
   local time. Date-only values (Game Pass) are shown as plain dates, because
@@ -20,13 +30,15 @@ import discord
 from gamebot.models import Deal, EpicFreeGame, GamePassEntry, PriceQuote
 from gamebot.textutil import truncate
 
-EPIC_COLOR = discord.Color.from_rgb(42, 42, 42)
-DEALS_COLOR = discord.Color.from_rgb(46, 160, 67)
-GP_ADDED_COLOR = discord.Color.from_rgb(16, 124, 16)
-GP_UPCOMING_COLOR = discord.Color.from_rgb(52, 120, 198)
-GP_LEAVING_COLOR = discord.Color.from_rgb(214, 116, 23)
+EPIC_COLOR = discord.Color.from_rgb(245, 184, 61)  # gold
+DEALS_COLOR = discord.Color.from_rgb(59, 142, 234)  # blue
+GAMEPASS_COLOR = discord.Color.from_rgb(60, 176, 67)  # green, for every Game Pass post
 INFO_COLOR = discord.Color.blurple()
 WARN_COLOR = discord.Color.from_rgb(200, 60, 60)
+
+EPIC_LABEL = "🎁 EPIC GAMES"
+DEAL_ICON = "🏷️"
+GAMEPASS_LABEL = "🎮 XBOX GAME PASS"
 
 MAX_FIELDS = 12  # per embed; keeps messages well under Discord's 6000 character budget
 OFFER_TYPES = {"BASE_GAME": None, "ADD_ON": "Add-on", "BUNDLE": "Bundle", "DLC": "DLC", "EDITION": "Edition"}
@@ -48,37 +60,39 @@ def short_tier(tier: str) -> str:
     return tier.replace("Game Pass ", "") if tier.startswith("Game Pass ") else tier
 
 
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}" if n == 1 else f"{n} {word}s"
+
+
 # ------------------------------------------------------------------ Epic
 
 def epic_embed(game: EpicFreeGame) -> discord.Embed:
     current = game.status == "current"
-    heading = "Free now on Epic Games Store" if current else "Free soon on Epic Games Store"
-    embed = discord.Embed(
-        title=truncate(game.title, 256),
-        url=game.store_url,
-        description=truncate(game.description, 350) or None,
-        color=EPIC_COLOR,
-    )
-    embed.set_author(name=heading)
     if game.original_price is not None:
-        embed.add_field(name="Price", value=f"~~{game.original_price.format()}~~ **Free**", inline=True)
-        embed.add_field(name="Discount", value="100% OFF", inline=True)
+        price = f"~~{game.original_price.format()}~~ → **FREE** (100% off)"
+    elif game.is_free_to_play:
+        price = "**Free-to-play** (no regular price listed)"
     else:
-        label = "Free-to-play (no regular price listed)" if game.is_free_to_play else "**Free**"
-        embed.add_field(name="Price", value=label, inline=True)
+        price = "**FREE**"
+    if current:
+        when = f"Free until {_ts(game.end, 'f')} ({_ts(game.end, 'R')})"
+    else:
+        when = f"Free from {_ts(game.start, 'f')} ({_ts(game.start, 'R')}) until {_ts(game.end, 'D')}"
+    lines = [price, when, f"**[Claim it on the Epic Games Store]({game.store_url})**"]
+    if game.description:
+        lines += ["", truncate(game.description, 300)]
+
+    embed = discord.Embed(
+        title=truncate(game.title, 256), url=game.store_url, description="\n".join(lines), color=EPIC_COLOR
+    )
+    embed.set_author(name=f"{EPIC_LABEL} · {'FREE NOW' if current else 'FREE NEXT'}")
     kind = OFFER_TYPES.get(game.offer_type, game.offer_type.replace("_", " ").title())
     if kind:
         embed.add_field(name="Type", value=kind, inline=True)
-    if current:
-        embed.add_field(name="Free until", value=f"{_ts(game.end)} ({_ts(game.end, 'R')})", inline=False)
-    else:
-        embed.add_field(name="Free from", value=f"{_ts(game.start)} ({_ts(game.start, 'R')})", inline=False)
-        embed.add_field(name="Free until", value=_ts(game.end), inline=False)
-    embed.add_field(name="Claim", value=f"[Open in Epic Games Store]({game.store_url})", inline=False)
     if game.image_url:
         embed.set_image(url=game.image_url)
     seller = f" · {game.seller}" if game.seller else ""
-    embed.set_footer(text=f"Source: Epic Games Store (India){seller}")
+    embed.set_footer(text=f"Epic Games Store · India{seller}")
     return embed
 
 
@@ -93,44 +107,46 @@ def _shows_as_reference(deal: Deal) -> bool:
     return not deal.is_verified_inr and deal.price.currency != "INR" and deal.regular.currency != "INR"
 
 
-def _deal_price_lines(deal: Deal, show_usd_reference: bool) -> tuple[str, str]:
-    """(field name, value) for a deal's price, honest about the currency."""
+def _deal_price_text(deal: Deal, show_usd_reference: bool) -> str:
+    """A deal's price line, honest about the currency."""
     if deal.is_verified_inr:
-        value = f"**{deal.price.format()}** ~~{deal.regular.format()}~~"
-        return "Price (INR)", value
+        return f"**{deal.price.format()}** ~~{deal.regular.format()}~~ · **-{deal.cut}%**"
     if deal.price.currency == "INR":
-        return "Price (INR)", (
-            "Unavailable: this store does not sell in INR. The rupee figure from the price source "
-            "is a currency conversion, so it is not shown."
+        return (
+            f"**-{deal.cut}%** · Price (INR) unavailable: this store does not sell in INR. "
+            "The rupee figure from the price source is a currency conversion, so it is not shown."
         )
-    unavailable = "Unavailable: no Indian store price was reported by the source."
+    text = f"**-{deal.cut}%** · Price (INR) unavailable: no Indian store price was reported by the source."
     if show_usd_reference and _shows_as_reference(deal):
-        unavailable += (
+        text += (
             f"\nReference only, {deal.price.currency} (not converted): "
             f"**{deal.price.format()}** ~~{deal.regular.format()}~~"
         )
-    return "Price (INR)", unavailable
+    return text
 
 
-def deal_embed(deal: Deal, show_usd_reference: bool = True, compact: bool = False) -> discord.Embed:
-    embed = discord.Embed(title=truncate(deal.title, 256), url=deal.url, color=DEALS_COLOR)
-    name, value = _deal_price_lines(deal, show_usd_reference)
-    embed.add_field(name=name, value=value, inline=False)
-    embed.add_field(name="Discount", value=f"-{deal.cut}%", inline=True)
-    embed.add_field(name="Store", value=deal.shop_name, inline=True)
+def deal_embed(deal: Deal, show_usd_reference: bool = True, compact: bool = True) -> discord.Embed:
+    """A deal card: price first, store in the header, small thumbnail (big image if compact=False)."""
+    details = []
     if deal.is_verified_inr and deal.is_store_low:
-        embed.add_field(name="Price history", value=f"Lowest ever on {deal.shop_name}", inline=True)
+        details.append(f"Lowest price ever on {deal.shop_name}")
     if deal.expiry:
-        embed.add_field(name="Ends", value=_ts(deal.expiry, "R"), inline=True)
+        details.append(f"Ends {_ts(deal.expiry, 'R')}")
+    description = _deal_price_text(deal, show_usd_reference)
+    if details:
+        description += "\n" + " · ".join(details)
+
+    embed = discord.Embed(title=truncate(deal.title, 256), url=deal.url, description=description, color=DEALS_COLOR)
+    embed.set_author(name=f"{DEAL_ICON} {deal.shop_name.upper()} DEAL")
     if deal.image_url:
         if compact:
             embed.set_thumbnail(url=deal.image_url)
         else:
             embed.set_image(url=deal.image_url)
     if deal.source == "itad":
-        footer = "Prices: IsThereAnyDeal · India region"
+        footer = "Prices from IsThereAnyDeal · India (INR)"
     else:
-        footer = "Prices: CheapShark · US store, USD only"
+        footer = "Prices from CheapShark · US store, USD only"
     embed.set_footer(text=footer)
     return embed
 
@@ -139,6 +155,7 @@ def quote_embed(quote: PriceQuote, show_usd_reference: bool = True) -> discord.E
     best = quote.best
     url = best.url if best else (quote.usd_reference.url if quote.usd_reference else None)
     embed = discord.Embed(title=truncate(quote.title, 256), url=url, color=DEALS_COLOR if best else WARN_COLOR)
+    embed.set_author(name=f"{DEAL_ICON} PRICE CHECK · INDIA")
     if best:
         price = f"**{best.price.format()}**"
         if best.cut > 0:
@@ -175,27 +192,27 @@ def quote_embed(quote: PriceQuote, show_usd_reference: bool = True) -> discord.E
 # ------------------------------------------------------------------ Game Pass
 
 def _entry_line(entry: GamePassEntry, category: str) -> str:
-    parts = []
     if category == "leaving":
-        parts.append(f"Leaves {fmt_date(entry.date)}")
+        when = f"Leaves **{fmt_date(entry.date)}**"
     elif category == "upcoming":
-        parts.append(f"Expected {fmt_date(entry.date)}" if entry.date else (entry.date_text or "Date not announced"))
+        when = f"Expected **{fmt_date(entry.date)}**" if entry.date else (entry.date_text or "Date not announced")
     else:
-        parts.append(f"Available {fmt_date(entry.date)}" if entry.date else "Available now")
+        when = f"Available **{fmt_date(entry.date)}**" if entry.date else "Available now"
+    first = [when]
     if entry.tiers:
-        parts.append(" · ".join(short_tier(t) for t in entry.tiers))
-    lines = [" | ".join(parts)]
-    if entry.platforms:
-        lines.append(", ".join(entry.platforms))
-    if entry.notes:
-        lines.append(", ".join(entry.notes))
+        first.append(" · ".join(short_tier(t) for t in entry.tiers))
+    lines = [" | ".join(first)]
+    extra = list(entry.platforms) + list(entry.notes)
+    if extra:
+        lines.append(", ".join(extra))
     return truncate("\n".join(lines), 1024)
 
 
+# category -> (header label, default title for n games)
 _GP_STYLE = {
-    "added": ("Now on Xbox Game Pass", GP_ADDED_COLOR),
-    "upcoming": ("Coming to Xbox Game Pass", GP_UPCOMING_COLOR),
-    "leaving": ("Leaving Xbox Game Pass", GP_LEAVING_COLOR),
+    "added": ("NOW AVAILABLE", lambda n: f"{_plural(n, 'game')} now on Game Pass"),
+    "upcoming": ("COMING SOON", lambda n: f"{_plural(n, 'game')} coming to Game Pass"),
+    "leaving": ("LEAVING SOON", lambda n: f"{_plural(n, 'game')} leaving Game Pass"),
 }
 
 
@@ -208,20 +225,21 @@ def gamepass_embeds(
     description: str | None = None,
 ) -> list[discord.Embed]:
     """One or more embeds listing games of one category (fields chunked to stay in limits)."""
-    heading, color = _GP_STYLE[category]
+    label, default_title = _GP_STYLE[category]
     chunks = [entries[i : i + MAX_FIELDS] for i in range(0, len(entries), MAX_FIELDS)] or [[]]
     embeds = []
     for index, chunk in enumerate(chunks):
-        embed = discord.Embed(color=color)
+        embed = discord.Embed(color=GAMEPASS_COLOR)
         if index == 0:
-            embed.title = truncate(title or heading, 256)
+            embed.set_author(name=f"{GAMEPASS_LABEL} · {label}")
+            embed.title = truncate(title or default_title(len(entries)), 256)
             if article and article.get("url"):
                 embed.url = article["url"]
             embed.description = description or "Confirmed by the official Xbox Wire announcement."
         for entry in chunk:
             embed.add_field(name=truncate(entry.title, 256), value=_entry_line(entry, category), inline=False)
         if index == len(chunks) - 1 and article:
-            embed.set_footer(text=truncate(f"Source: Xbox Wire · {article.get('title')}", 2048))
+            embed.set_footer(text=truncate(f"Xbox Wire · {article.get('title')}", 2048))
         embeds.append(embed)
     return embeds
 
@@ -234,12 +252,13 @@ def gamepass_notification(kind: str, payloads: list[dict[str, Any]]) -> list[dis
     entries = [entry_from_dict(p["entry"]) for p in payloads]
     article = next((p.get("article") for p in payloads if p.get("article")), None)
     promoted = any(p.get("promoted") for p in payloads)
-    description = None
+    title = description = None
     if promoted:
-        description = "Available from today, per the official release dates in the Xbox Wire announcement."
+        title = f"{_plural(len(entries), 'game')} available from today"
+        description = "Released on Game Pass today, per the official dates in the Xbox Wire announcement."
     elif category == "leaving":
         description = "Officially announced as leaving the Game Pass library. Play them while you can."
-    return gamepass_embeds(category, entries, article, description=description)
+    return gamepass_embeds(category, entries, article, title=title, description=description)
 
 
 def leaving_reminder_embeds(payload: dict[str, Any], today: date | None = None) -> list[discord.Embed]:
@@ -256,13 +275,14 @@ def leaving_reminder_embeds(payload: dict[str, Any], today: date | None = None) 
         "leaving",
         entries,
         payload.get("article"),
-        title=f"Reminder: leaving Game Pass {when}",
+        title=f"⏰ Last chance: leaving {when}",
         description=f"These games leave the Game Pass library on **{fmt_date(payload['leave_date'])}**.",
     )
 
 
 def article_embed(row: dict[str, Any]) -> discord.Embed:
-    embed = discord.Embed(title=truncate(row["title"], 256), url=row["url"], color=INFO_COLOR)
+    embed = discord.Embed(title=truncate(row["title"], 256), url=row["url"], color=GAMEPASS_COLOR)
+    embed.set_author(name=f"{GAMEPASS_LABEL} · NEWS")
     published = datetime.fromisoformat(row["published_at"])
     embed.description = truncate(row.get("summary"), 400) or None
     embed.add_field(name="Published", value=_ts(published, "D"), inline=True)
@@ -271,7 +291,7 @@ def article_embed(row: dict[str, Any]) -> discord.Embed:
         embed.add_field(name="Catalog changes", value=counts, inline=True)
     if row.get("image_url"):
         embed.set_thumbnail(url=row["image_url"])
-    embed.set_footer(text="Source: Xbox Wire")
+    embed.set_footer(text="Xbox Wire")
     return embed
 
 
@@ -284,7 +304,6 @@ def entry_rows_to_pages(category: str, rows: list[dict[str, Any]], per_page: int
     """
     from gamebot.services.gamepass_service import entry_from_row
 
-    color = _GP_STYLE[category][1]
     pages = []
     for start in range(0, len(rows), per_page):
         page = []
@@ -294,7 +313,7 @@ def entry_rows_to_pages(category: str, rows: list[dict[str, Any]], per_page: int
                 title=truncate(entry.title, 256),
                 url=row.get("article_url") or None,
                 description=_entry_line(entry, category),
-                color=color,
+                color=GAMEPASS_COLOR,
             )
             if row.get("artwork_url"):
                 card.set_thumbnail(url=row["artwork_url"])

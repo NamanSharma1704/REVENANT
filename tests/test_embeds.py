@@ -29,7 +29,7 @@ def test_inr_deal_shows_rupees():
 def test_usd_deal_never_shows_rupees_and_says_unavailable():
     text = _all_text(E.deal_embed(_deal("USD", source="cheapshark")))
     assert "₹" not in text
-    assert "Unavailable" in text
+    assert "unavailable" in text.lower()
     assert "US$9.99" in text and "not converted" in text
 
 
@@ -41,7 +41,7 @@ def test_converted_inr_shows_no_amount_at_all():
 
 def test_usd_reference_can_be_hidden():
     text = _all_text(E.deal_embed(_deal("USD", source="cheapshark"), show_usd_reference=False))
-    assert "US$" not in text and "Unavailable" in text
+    assert "US$" not in text and "unavailable" in text.lower()
 
 
 def test_quote_without_inr_explains_what_was_checked():
@@ -59,7 +59,9 @@ def test_epic_embed_has_price_discount_dates_and_link():
     game = next(g for g in parse_free_games(fixture_json("epic_free_games.json"), now) if g.title == "Bread and Fred")
     embed = E.epic_embed(game)
     text = _all_text(embed)
-    assert "~~₹539.00~~ **Free**" in text and "100% OFF" in text
+    assert "~~₹539.00~~ → **FREE** (100% off)" in text
+    assert embed.author.name == "🎁 EPIC GAMES · FREE NOW"
+    assert embed.color == E.EPIC_COLOR
     assert "<t:" in text and embed.url == game.store_url
     assert embed.image.url == game.image_url
 
@@ -73,7 +75,9 @@ def test_gamepass_embeds_chunk_large_lists_within_limits():
     assert len(embeds) == 3
     assert all(len(e.fields) <= 25 and len(e) <= 6000 for e in embeds)
     assert embeds[0].url == "https://news.xbox.com/x"
-    assert embeds[-1].footer.text.startswith("Source: Xbox Wire")
+    assert embeds[-1].footer.text.startswith("Xbox Wire")
+    assert embeds[0].author.name == "🎮 XBOX GAME PASS · LEAVING SOON"
+    assert embeds[0].title == "30 games leaving Game Pass"
 
 
 def test_leaving_reminder_wording():
@@ -84,10 +88,37 @@ def test_leaving_reminder_wording():
         "article": {"title": "Wave", "url": "https://news.xbox.com/x"},
     }
     [embed] = E.leaving_reminder_embeds(payload)
-    assert embed.title == "Reminder: leaving Game Pass in 2 days"
+    assert embed.title == "⏰ Last chance: leaving in 2 days"
     assert "15 Dec 2026" in embed.description
 
 
 def test_date_only_values_are_plain_dates():
     assert E.fmt_date(date(2026, 12, 1)) == "1 Dec 2026"
     assert E.fmt_date(None) == "Date not announced"
+
+
+def test_each_source_has_its_own_colour_and_header():
+    now = datetime(2026, 11, 30, 14, tzinfo=timezone.utc)
+    epic = E.epic_embed(next(g for g in parse_free_games(fixture_json("epic_free_games.json"), now) if g.status == "current"))
+    deal = E.deal_embed(_deal("INR"))
+    gamepass = E.gamepass_embeds("added", [GamePassEntry("added", "Hela", date(2026, 12, 1), None, ("PC",))], None)[0]
+    colours = {epic.color, deal.color, gamepass.color}
+    assert len(colours) == 3  # never the same stripe colour for two sources
+    assert epic.author.name.startswith("🎁 EPIC GAMES")
+    assert deal.author.name == "🏷️ STEAM DEAL"
+    assert gamepass.author.name.startswith("🎮 XBOX GAME PASS")
+    # Shape: Epic is a big banner, deals are compact cards.
+    assert epic.image.url and not epic.thumbnail.url
+    assert deal.thumbnail.url is None or not deal.image.url
+
+
+def test_every_game_pass_post_type_shares_the_green_identity():
+    entry = GamePassEntry("leaving", "Game D", date(2026, 12, 15), "December 15", ("PC",))
+    payload = {"leave_date": "2026-12-15", "days_left": 2, "entries": [entry.__dict__ | {"date": "2026-12-15"}], "article": None}
+    embeds = [
+        *E.gamepass_embeds("added", [entry], None),
+        *E.gamepass_embeds("upcoming", [entry], None),
+        *E.gamepass_embeds("leaving", [entry], None),
+        *E.leaving_reminder_embeds(payload),
+    ]
+    assert {e.color for e in embeds} == {E.GAMEPASS_COLOR}

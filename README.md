@@ -41,8 +41,9 @@ Discord does not allow a command to be both runnable on its own and have subcomm
 | `/setup disable <feed>` | Stop a feed, or all of them (Manage Server) |
 | `/setup reminders <on/off>` | 7-day and 2-day departure reminders (Manage Server) |
 | `/setup view` | Show this server's configuration |
+| `/setup preview` | Privately preview what each kind of automatic update looks like |
 
-Every command reply is private: only the person who ran the command sees it ("Only you can see this"), so lookups never clutter a channel. The automatic updates are still posted publicly in the channel chosen with `/setup`. Multi-result commands are paginated with buttons. Feeds: *Epic Games freebies*, *PC game deals*, *Game Pass: games added*, *Game Pass: games leaving* (reminders go here too), *Game Pass: upcoming games*.
+Automatic updates are easy to tell apart: **Epic freebies** have a gold stripe, a "🎁 EPIC GAMES" header and a big banner; **deals** have a blue stripe, a "🏷️ STEAM DEAL" header (or the store's name) and a compact card with the price first; **Xbox Game Pass** posts all have a green stripe, a "🎮 XBOX GAME PASS" header and a list of games. Every command reply is private: only the person who ran the command sees it ("Only you can see this"), so lookups never clutter a channel. The automatic updates are still posted publicly in the channel chosen with `/setup`. Multi-result commands are paginated with buttons. Feeds: *Epic Games freebies*, *PC game deals*, *Game Pass: games added*, *Game Pass: games leaving* (reminders go here too), *Game Pass: upcoming games*.
 
 ## Setup
 

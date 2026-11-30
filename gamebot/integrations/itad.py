@@ -81,7 +81,8 @@ def _dt(value: str | None) -> datetime | None:
 
 def image_from_assets(assets: dict[str, Any] | None) -> str | None:
     assets = assets or {}
-    for key in ("banner600", "banner400", "boxart", "banner300", "banner145"):
+    # Portrait box art first: it fills Discord's small thumbnail slot much better than a wide banner.
+    for key in ("boxart", "banner400", "banner600", "banner300", "banner145"):
         if assets.get(key):
             return assets[key]
     return None

@@ -184,6 +184,38 @@ class Setup(commands.GroupCog, group_name="setup", group_description="Configure 
             ephemeral=True,
         )
 
+    @app_commands.command(name="preview", description="Privately see what each kind of automatic update looks like")
+    async def preview(self, interaction: discord.Interaction) -> None:
+        """One real example per source, built exactly like the automatic posts."""
+        from gamebot.discord_ui.embeds import deal_embed, epic_embed, gamepass_embeds
+        from gamebot.services.gamepass_service import entry_from_row
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        embeds: list[discord.Embed] = []
+        games = await self.bot.epic.current() or await self.bot.epic.upcoming()
+        if games:
+            embeds.append(epic_embed(games[0]))
+        deals = await self.bot.deals.latest(limit=20)
+        deal = next((d for d in deals if d.is_verified_inr), deals[0] if deals else None)
+        if deal:
+            embeds.append(deal_embed(deal, self.bot.settings.show_usd_reference))
+        for category, rows in (("upcoming", await self.bot.gamepass.upcoming()), ("added", await self.bot.gamepass.added())):
+            if rows:
+                article = {"title": rows[0].get("article_title"), "url": rows[0].get("article_url")}
+                embeds.extend(gamepass_embeds(category, [entry_from_row(r) for r in rows[:3]], article)[:1])
+                break
+        if not embeds:
+            await interaction.followup.send(
+                embed=info_embed("Nothing to preview yet", "The bot is still collecting updates. Try again in a minute."),
+                ephemeral=True,
+            )
+            return
+        await interaction.followup.send(
+            content="**Preview** of the automatic updates, with real current data. Only you can see this.",
+            embeds=embeds,
+            ephemeral=True,
+        )
+
     @app_commands.command(name="view", description="Show this server's configuration")
     async def view(self, interaction: discord.Interaction) -> None:
         assert interaction.guild is not None

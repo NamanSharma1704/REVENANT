@@ -149,7 +149,7 @@ async def test_reminder_wording_uses_the_delivery_day(repo, settings):
     payload = {"leave_date": "2026-12-15", "days_left": 7, "entries": [entry], "article": None}
     await repo.enqueue("gp_leaving_reminder", "2026-12-15:7d", payload, NOW)
     await notifier.dispatch_pending(datetime(2026, 12, 13, 6, tzinfo=timezone.utc))  # queued at 7 days, posted 2 days out
-    assert channel.sent[0][0].title == "Reminder: leaving Game Pass in 2 days"
+    assert channel.sent[0][0].title == "⏰ Last chance: leaving in 2 days"
 
 
 
