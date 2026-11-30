@@ -35,8 +35,9 @@ Discord does not allow a command to be both runnable on its own and have subcomm
 | `/gamepass added` | Games added in the last 30 days |
 | `/gamepass leaving` | Announced departures, soonest first |
 | `/gamepass upcoming` | Games announced for a future date |
-| `/setup channel <feed> <channel>` | Choose where a feed posts (Manage Server) |
-| `/setup disable <feed>` | Stop a feed (Manage Server) |
+| `/setup here [feed]` | Post all updates (or one feed) in the channel you run it in (Manage Server) |
+| `/setup channel <feed> <channel>` | Choose where a single feed posts (Manage Server) |
+| `/setup disable <feed>` | Stop a feed, or all of them (Manage Server) |
 | `/setup reminders <on/off>` | 7-day and 2-day departure reminders (Manage Server) |
 | `/setup view` | Show this server's configuration |
 
@@ -48,9 +49,11 @@ Multi-result commands are paginated with buttons. Feeds: *Epic Games freebies*, 
 
 1. Go to <https://discord.com/developers/applications>, create an application, open **Bot** and click **Reset Token**. This is `DISCORD_TOKEN`.
 2. No privileged intents are needed.
-3. Invite the bot with the `bot` and `applications.commands` scopes and these permissions: View Channels, Send Messages, Embed Links (permission integer `19456`):
+3. Invite the bot with the `bot` and `applications.commands` scopes and these permissions: View Channels, Send Messages, Embed Links and Manage Webhooks (permission integer `536890368`):
 
-   `https://discord.com/oauth2/authorize?client_id=YOUR_APP_ID&scope=bot+applications.commands&permissions=19456`
+   `https://discord.com/oauth2/authorize?client_id=YOUR_APP_ID&scope=bot+applications.commands&permissions=536890368`
+
+   Manage Webhooks lets the bot remember each server's `/setup` choices inside Discord (see "Where settings are kept" below). The bot never posts through webhooks and doesn't need Administrator.
 
 ### 2. Get an IsThereAnyDeal API key
 
@@ -92,31 +95,17 @@ python -m gamebot
 | :--- | :--- |
 | Only web services are free | Serves a health page at `/healthz` on `$PORT`; Render watches it and restarts the bot if it stays unhealthy for a minute |
 | The service sleeps after 15 minutes without incoming traffic (the bot's own Discord connection does not count) | `KEEP_ALIVE=true` makes it request its own public URL every 10 minutes |
-| Files, including the SQLite database, are wiped on every deploy, restart or sleep, and Render may restart free services at any time | Feed channels come from environment variables, which survive. `EPHEMERAL_STORAGE=true` makes the first sync after a restart record what already exists instead of posting it again |
+| Files, including the SQLite database, are wiped on every deploy, restart or sleep, and Render may restart free services at any time | Each server's `/setup` choices are stored in Discord itself and read back on start (see "Where settings are kept"). `EPHEMERAL_STORAGE=true` makes the first sync after a restart record what already exists instead of posting it again |
 
 **Steps**
 
-1. In Discord, turn on **Developer Mode** (User Settings > Advanced), invite the bot to your server, then right-click each channel you want a feed in and choose **Copy Channel ID**.
-2. In the Render Dashboard choose **New > Blueprint** and connect this GitHub repository.
-3. Render asks for the values marked `sync: false`: `DISCORD_TOKEN`, `ITAD_API_KEY` and the five channel IDs (`EPIC_CHANNEL_ID`, `DEALS_CHANNEL_ID`, `GP_ADDED_CHANNEL_ID`, `GP_LEAVING_CHANNEL_ID`, `GP_UPCOMING_CHANNEL_ID`). Enter `0` for a feed you don't want. Several feeds may share one channel. Instead of typing them, you can import your `.env` file in the service's **Environment** tab; just add the five channel IDs to it first. Importing is safe: the free-plan switches (`EPHEMERAL_STORAGE`, `KEEP_ALIVE`) come from `render.yaml`, and `.env.example` keeps them commented out so an import cannot turn them off.
-4. Apply. The logs should show `Health server listening`, `Logged in as ...`, `Applied 5 of 5 feed channel(s)` and one `Sync ... ok` line per source.
-5. **Stop any other copy of the bot**, such as the one on your PC. Two copies with the same token would both answer commands and both post every update.
+1. In the Render Dashboard choose **New > Blueprint** and connect this GitHub repository.
+2. Render asks for `DISCORD_TOKEN` and `ITAD_API_KEY` (or import your `.env` file in the service's **Environment** tab; that is safe, because `.env.example` keeps the free-plan switches commented out so an import cannot turn them off).
+3. Apply. The logs should show `Health server listening`, `Logged in as ...` and one `Sync ... ok` line per source.
+4. **Stop any other copy of the bot**, such as the one on your PC. Two copies with the same token would both answer commands and both post every update.
+5. In Discord, run `/setup here` in the channel that should get the updates.
 
-To change a feed's channel later, edit the variable in the service's **Environment** tab; Render restarts the bot with the new value. `/setup channel` also works, but on the free plan it is forgotten at the next restart (the bot says so when you use it).
-
-**Adding the bot to more servers (free plan)**
-
-Every channel variable accepts several IDs separated by commas, one per server. To send all feeds of a server to one channel, use `ALL_FEEDS_CHANNEL_IDS`:
-
-```
-ALL_FEEDS_CHANNEL_IDS=1576769534608674862,<channel ID in the new server>
-```
-
-1. Invite the bot to the new server with the same invite link, and copy the ID of the channel it should post in.
-2. In Render's **Environment** tab, append that ID to `ALL_FEEDS_CHANNEL_IDS` (or to individual feed variables, such as `DEALS_CHANNEL_ID`, for per-feed channels). Save; Render restarts the bot.
-3. Run `/setup view` in the new server to confirm.
-
-The order of steps 1 and 2 doesn't matter: the bot re-applies the list whenever it joins a server. A new server receives news from then on, not past posts. `ALL_FEEDS_CHANNEL_IDS` and the per-feed variables can be combined; if one server ends up with two channels for the same feed, the bot logs a warning and uses the last one.
+**Adding the bot to more servers:** invite it with the same link and run `/setup here` in a channel there. Nothing to change on Render, no restart. A new server receives news from then on, not past posts.
 
 **What to expect on the free plan**
 
@@ -129,7 +118,13 @@ The order of steps 1 and 2 doesn't matter: the bot re-applies the list whenever 
 
 ### 5. Point the feeds at channels
 
-In your server run `/setup channel` once per feed, then `/setup view` to check. The bot verifies it can post in a channel before saving it.
+In your server, run `/setup here` in the channel that should get every update. To split feeds across channels, use `/setup here feed:<feed>` in each channel, or `/setup channel`. `/setup view` shows the result. The bot checks it can post in a channel before saving it.
+
+### Where settings are kept
+
+Each server's `/setup` choices are saved in the database **and** in Discord itself: for every channel that receives updates, the bot keeps one webhook there named after its feeds, for example `REVENANT feeds: epic deals added leaving upcoming`. On start, and when it joins a server, the bot reads these back, so settings survive hosts that wipe the database (Render's free plan) and moving the bot to another host. Deleting a channel deletes its webhook and therefore its setting. The webhooks are never used to post. This needs the **Manage Webhooks** permission; without it `/setup` still works but, on such hosts, only until the next restart, and `/setup view` says so.
+
+Channels can also be set with environment variables (`ALL_FEEDS_CHANNEL_IDS`, or `EPIC_CHANNEL_ID` and friends, each taking comma-separated IDs, one channel per server). They are applied after the stored settings, so they take priority; leave them empty to manage everything with `/setup`.
 
 ## Checking the sources without Discord
 

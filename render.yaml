@@ -10,11 +10,14 @@
 # - Free services sleep after 15 minutes without inbound traffic, and the
 #   bot's own Discord connection does not count, so KEEP_ALIVE pings the
 #   service's public URL every 10 minutes.
-# - Files are wiped on every deploy, restart or spin-down, so feed channels
-#   come from environment variables, and EPHEMERAL_STORAGE makes the first
-#   sync after a restart record existing news instead of posting it again.
+# - Files are wiped on every deploy, restart or spin-down. Each server's
+#   /setup choices are kept in Discord itself and read back on start, and
+#   EPHEMERAL_STORAGE makes the first sync after a restart record existing
+#   news instead of posting it again.
 # - 750 free hours per month cover one always-on service. Do not run other
 #   free services in the same Render workspace, or the hours run out.
+#
+# After deploying, run /setup here in Discord, in the channel for updates.
 
 services:
   - type: web
@@ -31,20 +34,6 @@ services:
       - key: DISCORD_TOKEN
         sync: false
       - key: ITAD_API_KEY
-        sync: false
-      # Channel IDs (Discord: Developer Mode on, right-click a channel, Copy Channel ID).
-      # Enter 0 for a feed you do not want. For several servers, separate IDs with
-      # commas, or add ALL_FEEDS_CHANNEL_IDS in the Dashboard (every feed, one
-      # channel per server).
-      - key: EPIC_CHANNEL_ID
-        sync: false
-      - key: DEALS_CHANNEL_ID
-        sync: false
-      - key: GP_ADDED_CHANNEL_ID
-        sync: false
-      - key: GP_LEAVING_CHANNEL_ID
-        sync: false
-      - key: GP_UPCOMING_CHANNEL_ID
         sync: false
       # Free-plan behaviour (see the comments at the top)
       - key: EPHEMERAL_STORAGE

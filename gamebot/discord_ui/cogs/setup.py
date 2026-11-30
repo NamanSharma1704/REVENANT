@@ -1,4 +1,8 @@
-"""/setup: per-server channel configuration (requires Manage Server)."""
+"""/setup: per-server channel configuration (requires Manage Server).
+
+Every change is saved in the database and also stored in Discord itself (see
+settings_store), so it survives hosts that wipe the database on restart.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +13,6 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from gamebot.config import ALL_FEEDS_ENV_VAR, CHANNEL_ENV_VARS
 from gamebot.discord_ui.embeds import INFO_COLOR, error_embed, info_embed
 
 if TYPE_CHECKING:
@@ -23,7 +26,13 @@ FEEDS = {
     "gp_upcoming": "Game Pass: upcoming games",
 }
 FEED_CHOICES = [app_commands.Choice(name=label, value=key) for key, label in FEEDS.items()]
+HERE_CHOICES = [app_commands.Choice(name="All updates", value="all"), *FEED_CHOICES]
 REQUIRED_PERMISSIONS = ("view_channel", "send_messages", "embed_links")
+
+
+def _missing_permissions(channel: discord.abc.GuildChannel, me: discord.Member) -> list[str]:
+    perms = channel.permissions_for(me)
+    return [p.replace("_", " ") for p in REQUIRED_PERMISSIONS if not getattr(perms, p)]
 
 
 @app_commands.guild_only()
@@ -33,51 +42,99 @@ class Setup(commands.GroupCog, group_name="setup", group_description="Configure 
         self.bot = bot
         super().__init__()
 
-    @app_commands.command(name="channel", description="Choose the channel for a feed")
-    @app_commands.describe(feed="Which updates to post", channel="Where to post them")
-    @app_commands.choices(feed=FEED_CHOICES)
-    async def channel(self, interaction: discord.Interaction, feed: app_commands.Choice[str], channel: discord.TextChannel) -> None:
+    # ------------------------------------------------------------------ helpers
+
+    async def _save(self, guild: discord.Guild, feeds: list[str]) -> str:
+        """Store the server's settings in Discord; returns a note for the reply (empty if all good)."""
+        stored = await self.bot.settings_store.save(guild, await self.bot.repo.get_guild(guild.id))
+        note = ""
+        if not stored and self.bot.settings.ephemeral_storage:
+            note += (
+                "\n\nI couldn't save this in Discord, so it will be forgotten when the bot restarts. "
+                "Give me the **Manage Webhooks** permission and run the command again."
+            )
+        if self._env_overrides(guild, feeds):
+            note += (
+                "\n\nThe bot's host also sets channels for this server with environment variables "
+                "(such as `EPIC_CHANNEL_ID`). Those win after a restart, so remove them to manage "
+                "everything with `/setup`."
+            )
+        return note
+
+    def _env_overrides(self, guild: discord.Guild, feeds: list[str]) -> bool:
+        for feed in feeds:
+            for channel_id in self.bot.settings.env_channels.get(feed, ()):
+                channel = self.bot.get_channel(channel_id)
+                if channel is not None and getattr(getattr(channel, "guild", None), "id", None) == guild.id:
+                    return True
+        return False
+
+    async def _set_channel(self, interaction: discord.Interaction, feeds: list[str], channel: discord.TextChannel, label: str) -> None:
         assert interaction.guild is not None
-        perms = channel.permissions_for(interaction.guild.me)
-        missing = [p.replace("_", " ") for p in REQUIRED_PERMISSIONS if not getattr(perms, p)]
+        missing = _missing_permissions(channel, interaction.guild.me)
         if missing:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 embed=error_embed(f"I can't post in {channel.mention}. Missing permission(s): **{', '.join(missing)}**."),
                 ephemeral=True,
             )
             return
-        await self.bot.repo.set_guild_channel(interaction.guild.id, feed.value, channel.id, datetime.now(timezone.utc))
-        message = f"**{feed.name}** will be posted in {channel.mention}."
-        if self.bot.settings.ephemeral_storage:
-            message += (
-                "\n\nThis host's storage is temporary, so this is forgotten on the next restart. "
-                f"To keep it, add `{channel.id}` to `{ALL_FEEDS_ENV_VAR}` (every feed) or "
-                f"`{CHANNEL_ENV_VARS[feed.value]}` (this feed only) in the host's environment settings, "
-                "separated by a comma from any IDs already there."
+        now = datetime.now(timezone.utc)
+        for feed in feeds:
+            await self.bot.repo.set_guild_channel(interaction.guild.id, feed, channel.id, now)
+        note = await self._save(interaction.guild, feeds)
+        await interaction.followup.send(
+            embed=info_embed("Saved", f"**{label}** will be posted in {channel.mention}.{note}"), ephemeral=True
+        )
+
+    # ------------------------------------------------------------------ commands
+
+    @app_commands.command(name="here", description="Post updates in this channel")
+    @app_commands.describe(feed="Which updates to post here (default: all of them)")
+    @app_commands.choices(feed=HERE_CHOICES)
+    async def here(self, interaction: discord.Interaction, feed: app_commands.Choice[str] | None = None) -> None:
+        if not isinstance(interaction.channel, discord.TextChannel):
+            await interaction.response.send_message(
+                embed=error_embed("Run this in a normal text or announcement channel."), ephemeral=True
             )
-        await interaction.response.send_message(embed=info_embed("Saved", message), ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if feed is None or feed.value == "all":
+            await self._set_channel(interaction, list(FEEDS), interaction.channel, "All updates")
+        else:
+            await self._set_channel(interaction, [feed.value], interaction.channel, feed.name)
+
+    @app_commands.command(name="channel", description="Choose the channel for one feed")
+    @app_commands.describe(feed="Which updates to post", channel="Where to post them")
+    @app_commands.choices(feed=FEED_CHOICES)
+    async def channel(self, interaction: discord.Interaction, feed: app_commands.Choice[str], channel: discord.TextChannel) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await self._set_channel(interaction, [feed.value], channel, feed.name)
 
     @app_commands.command(name="disable", description="Stop posting a feed in this server")
-    @app_commands.choices(feed=FEED_CHOICES)
+    @app_commands.choices(feed=HERE_CHOICES)
     async def disable(self, interaction: discord.Interaction, feed: app_commands.Choice[str]) -> None:
         assert interaction.guild is not None
-        await self.bot.repo.set_guild_channel(interaction.guild.id, feed.value, None, datetime.now(timezone.utc))
-        await interaction.response.send_message(
-            embed=info_embed("Disabled", f"**{feed.name}** will no longer be posted."), ephemeral=True
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        feeds = list(FEEDS) if feed.value == "all" else [feed.value]
+        now = datetime.now(timezone.utc)
+        for key in feeds:
+            await self.bot.repo.set_guild_channel(interaction.guild.id, key, None, now)
+        note = await self._save(interaction.guild, feeds)
+        await interaction.followup.send(
+            embed=info_embed("Disabled", f"**{feed.name}** will no longer be posted.{note}"), ephemeral=True
         )
 
     @app_commands.command(name="reminders", description="Turn Game Pass departure reminders (7 and 2 days before) on or off")
     async def reminders(self, interaction: discord.Interaction, enabled: bool) -> None:
         assert interaction.guild is not None
+        await interaction.response.defer(ephemeral=True, thinking=True)
         await self.bot.repo.set_guild_reminders(interaction.guild.id, enabled, datetime.now(timezone.utc))
+        note = await self._save(interaction.guild, [])
         state = "on" if enabled else "off"
-        message = f"Departure reminders are now **{state}**. They post in the Game Pass leaving channel."
-        if self.bot.settings.ephemeral_storage:
-            message += (
-                "\n\nTo keep this after restarts, set "
-                f"`LEAVING_REMINDERS={str(enabled).lower()}` in the host's environment settings."
-            )
-        await interaction.response.send_message(embed=info_embed("Saved", message), ephemeral=True)
+        await interaction.followup.send(
+            embed=info_embed("Saved", f"Departure reminders are now **{state}**. They post in the Game Pass leaving channel.{note}"),
+            ephemeral=True,
+        )
 
     @app_commands.command(name="view", description="Show this server's configuration")
     async def view(self, interaction: discord.Interaction) -> None:
@@ -89,6 +146,13 @@ class Setup(commands.GroupCog, group_name="setup", group_description="Configure 
             embed.add_field(name=label, value=f"<#{channel_id}>" if channel_id else "Not set", inline=False)
         reminders = config.get("leaving_reminders", 1)
         embed.add_field(name="Departure reminders", value="On" if reminders else "Off", inline=False)
+        if self.bot.settings.ephemeral_storage:
+            kept = (
+                "Yes, stored in Discord"
+                if self.bot.settings_store.can_store(interaction.guild)
+                else "No: give the bot the Manage Webhooks permission, then run `/setup here` again"
+            )
+            embed.add_field(name="Kept after restarts", value=kept, inline=False)
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
 

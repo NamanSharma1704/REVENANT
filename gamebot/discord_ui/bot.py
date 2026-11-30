@@ -14,6 +14,7 @@ from gamebot.config import Settings
 from gamebot.db import Database, Repository
 from gamebot.discord_ui.embeds import error_embed
 from gamebot.discord_ui.notifier import Notifier, RestartSeeder
+from gamebot.discord_ui.settings_store import FEED_TOKENS, DiscordSettingsStore
 from gamebot.http import HttpClient, SourceError
 from gamebot.integrations.cheapshark import CheapSharkClient
 from gamebot.integrations.epic import EpicClient
@@ -71,6 +72,7 @@ class GameBot(commands.Bot):
         self.web = build_http(settings)  # note: discord.Client already uses self.http
         self.epic, self.deals, self.gamepass = build_services(settings, self.web, self.repo)
         self.notifier = Notifier(self, self.repo, settings)
+        self.settings_store = DiscordSettingsStore(self)
         self.seeder: RestartSeeder | None = None
         self.scheduler = Scheduler(
             self.repo, after_job=self._after_job, heartbeat_file=settings.database_path.parent / "heartbeat"
@@ -132,6 +134,18 @@ class GameBot(commands.Bot):
             await self.web.get_text(f"{self.settings.keep_alive_url}/")
         except SourceError as exc:
             log.warning("Keep-alive ping failed: %s", exc)
+
+    async def _restore_settings(self, guilds: list[discord.Guild] | None = None) -> None:
+        """Load each server's /setup choices back from Discord (they survive a wiped database)."""
+        now = datetime.now(timezone.utc)
+        for guild in guilds if guilds is not None else self.guilds:
+            stored = await self.settings_store.load(guild)
+            if stored is None:
+                continue
+            for feed in FEED_TOKENS:
+                await self.repo.set_guild_channel(guild.id, feed, stored["channels"].get(feed), now)
+            await self.repo.set_guild_reminders(guild.id, stored["reminders"], now)
+            log.info("Restored settings for %s: %d feed(s)", guild.name, len(stored["channels"]))
 
     async def _apply_env_channels(self) -> None:
         """Re-apply feed channels from environment variables (they survive a wiped database).
@@ -221,10 +235,12 @@ class GameBot(commands.Bot):
 
     async def on_ready(self) -> None:
         log.info("Logged in as %s (%s) in %d guild(s)", self.user, getattr(self.user, "id", "?"), len(self.guilds))
-        await self._apply_env_channels()
+        await self._restore_settings()
+        await self._apply_env_channels()  # environment variables, if any, take priority
 
     async def on_guild_join(self, guild: discord.Guild) -> None:
         log.info("Joined server %s (%s)", guild.name, guild.id)
+        await self._restore_settings([guild])  # e.g. re-invited after being removed
         await self._apply_env_channels()  # its channel IDs may already be listed in the environment
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:

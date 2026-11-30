@@ -41,7 +41,8 @@ HELP_SECTIONS = (
     ),
     (
         "Server setup (Manage Server)",
-        "`/setup channel` Pick the channel for a feed\n"
+        "`/setup here` Post all updates in this channel\n"
+        "`/setup channel` Pick the channel for a single feed\n"
         "`/setup disable` Stop posting a feed\n"
         "`/setup reminders` Toggle 7-day and 2-day departure reminders\n"
         "`/setup view` Show this server's configuration",
