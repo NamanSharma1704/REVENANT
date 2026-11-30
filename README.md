@@ -54,6 +54,7 @@ Multi-result commands are paginated with buttons. Feeds: *Epic Games freebies*, 
    `https://discord.com/oauth2/authorize?client_id=YOUR_APP_ID&scope=bot+applications.commands&permissions=536890368`
 
    Manage Webhooks lets the bot remember each server's `/setup` choices inside Discord (see "Where settings are kept" below). The bot never posts through webhooks and doesn't need Administrator.
+4. So the **Add App** button on the bot's profile works too, open **Installation** in the Developer Portal and, under **Default Install Settings > Guild Install**, add the `bot` scope next to `applications.commands` and the same four permissions. Without the `bot` scope, that button adds only the slash commands, and the bot cannot post in that server (`/setup` then explains this). **User Install** ("Add to My Apps") is optional: it lets people use the lookup commands, such as `/epic free` and `/deals search`, in DMs and other servers, but never posts feeds; `/setup` is not offered there.
 
 ### 2. Get an IsThereAnyDeal API key
 

@@ -35,12 +35,26 @@ def _missing_permissions(channel: discord.abc.GuildChannel, me: discord.Member) 
     return [p.replace("_", " ") for p in REQUIRED_PERMISSIONS if not getattr(perms, p)]
 
 
+INVITE_HINT = (
+    "Only my commands were added to this server, not the bot itself, so I can't see or post in channels here. "
+    "Add me again with **Add to Server** from my profile (or the invite link), then run this command again."
+)
+
+
 @app_commands.guild_only()
+@app_commands.allowed_installs(guilds=True, users=False)  # needs the bot in the server; useless in "My Apps"
 @app_commands.default_permissions(manage_guild=True)
 class Setup(commands.GroupCog, group_name="setup", group_description="Configure where this server receives updates"):
     def __init__(self, bot: GameBot) -> None:
         self.bot = bot
         super().__init__()
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """Every /setup command needs the bot itself to be a member of the server."""
+        if interaction.guild is not None and interaction.guild.me is not None:
+            return True
+        await interaction.response.send_message(embed=error_embed(INVITE_HINT), ephemeral=True)
+        return False
 
     # ------------------------------------------------------------------ helpers
 

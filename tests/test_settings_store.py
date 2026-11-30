@@ -161,3 +161,23 @@ async def test_setup_survives_a_wiped_database(repo):
     assert restored["leaving_reminders"] == 1
     assert await fresh.guild_targets("deals") == [(guild.id, 111)]
     await fresh_db.close()
+
+
+# ------------------------------------------------------------------ commands-only installs
+
+async def test_setup_explains_when_only_commands_were_added(settings):
+    from gamebot.discord_ui.cogs.setup import INVITE_HINT, Setup
+
+    sent = []
+
+    class Response:
+        async def send_message(self, *, embed, ephemeral):
+            sent.append((embed.description, ephemeral))
+
+    cog = Setup.__new__(Setup)  # interaction_check needs no bot state
+    no_bot = SimpleNamespace(guild=None, response=Response())
+    assert await Setup.interaction_check(cog, no_bot) is False
+    assert sent == [(INVITE_HINT, True)]
+
+    with_bot = SimpleNamespace(guild=SimpleNamespace(me=object()), response=Response())
+    assert await Setup.interaction_check(cog, with_bot) is True
