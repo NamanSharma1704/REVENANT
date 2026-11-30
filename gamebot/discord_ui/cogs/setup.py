@@ -201,8 +201,10 @@ class Setup(commands.GroupCog, group_name="setup", group_description="Configure 
             embeds.append(deal_embed(deal, self.bot.settings.show_usd_reference))
         for category, rows in (("upcoming", await self.bot.gamepass.upcoming()), ("added", await self.bot.gamepass.added())):
             if rows:
+                rows = rows[:3]
                 article = {"title": rows[0].get("article_title"), "url": rows[0].get("article_url")}
-                embeds.extend(gamepass_embeds(category, [entry_from_row(r) for r in rows[:3]], article)[:1])
+                artwork = {r["norm_title"]: r["artwork_url"] for r in rows if r.get("artwork_url")}
+                embeds.extend(gamepass_embeds(category, [entry_from_row(r) for r in rows], article, artwork=artwork))
                 break
         if not embeds:
             await interaction.followup.send(

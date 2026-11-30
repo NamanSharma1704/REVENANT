@@ -57,7 +57,7 @@ async def test_group_is_sent_as_one_message_and_not_resent(repo, settings):
     notifier = Notifier(FakeClient({10: channel}), repo, settings)
     await _queue_gamepass(repo, ["A", "B", "C"])
     assert await notifier.dispatch_pending(NOW) == 1
-    assert len(channel.sent) == 1 and len(channel.sent[0][0].fields) == 3
+    assert len(channel.sent) == 1 and len(channel.sent[0]) == 4  # header + one card per game
     assert await repo.pending_notifications() == []
     assert await notifier.dispatch_pending(NOW) == 0
 
@@ -204,3 +204,32 @@ async def test_deleted_webhook_falls_back_without_reposting(repo, settings):
     assert [m[0][0].title for m in hook.sent] == ["one"]
     assert [m[0].title for m in channel.sent] == ["two", "three"]  # only what the webhook had not posted
     assert count == 3 and store.forgotten == [10]
+
+
+
+async def test_game_pass_post_waits_for_cover_art_then_includes_it(repo, settings):
+    await repo.set_guild_channel(1, "gp_upcoming", 10, NOW)
+    entry = GamePassEntry("upcoming", "Hela", date(2026, 12, 9), "December 9", ("PC",))
+    await repo.insert_entry(entry, "hela", None, NOW)  # lookup not done yet
+    channel = FakeChannel()
+    notifier = Notifier(FakeClient({10: channel}), repo, settings)
+    await repo.enqueue("gp_upcoming", "entry:1", {"entry": entry, "article": None}, NOW, group_key="w|gp_upcoming")
+
+    await notifier.dispatch_pending(NOW + timedelta(minutes=1))
+    assert channel.sent == []  # waiting for the cover
+
+    await repo.set_artwork("hela", "https://img/hela.jpg")
+    await notifier.dispatch_pending(NOW + timedelta(minutes=2))
+    header, card = channel.sent[0]
+    assert card.title == "Hela" and card.thumbnail.url == "https://img/hela.jpg"
+
+
+async def test_game_pass_post_goes_out_without_art_after_the_wait(repo, settings):
+    await repo.set_guild_channel(1, "gp_upcoming", 10, NOW)
+    entry = GamePassEntry("upcoming", "Hela", date(2026, 12, 9), "December 9", ("PC",))
+    await repo.insert_entry(entry, "hela", None, NOW)  # lookup never finishes
+    channel = FakeChannel()
+    notifier = Notifier(FakeClient({10: channel}), repo, settings)
+    await repo.enqueue("gp_upcoming", "entry:1", {"entry": entry, "article": None}, NOW, group_key="w|gp_upcoming")
+    await notifier.dispatch_pending(NOW + timedelta(minutes=11))
+    assert len(channel.sent) == 1 and channel.sent[0][1].thumbnail.url is None

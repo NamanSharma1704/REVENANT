@@ -113,5 +113,6 @@ def test_cards_have_thumbnails_and_fit_discord_limits():
     assert [len(p) for p in pages] == [5, 5, 2]
     first = pages[0]
     assert first[0].thumbnail.url == "https://img/0.jpg" and first[1].thumbnail.url is None
-    assert first[0].url == "https://news.xbox.com/x" and first[-1].footer.text.startswith("Source: Xbox Wire")
+    assert first[0].url.startswith("https://news.xbox.com/x#") and first[-1].footer.text.startswith("Source: Xbox Wire")
+    assert len({card.url for card in first}) == len(first)  # Discord merges embeds sharing a URL
     assert all(len(p) <= 10 and sum(len(e) for e in p) <= 6000 for p in pages)

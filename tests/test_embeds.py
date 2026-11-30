@@ -5,6 +5,10 @@ from gamebot.integrations.epic import parse_free_games
 from gamebot.models import Deal, GamePassEntry, Money, PriceQuote
 from tests.conftest import fixture_json
 
+from gamebot.config import load_settings
+
+_SETTINGS = load_settings(env_file=None, require_token=False)
+
 
 def _all_text(embed) -> str:
     parts = [embed.title or "", embed.description or "", embed.footer.text or ""]
@@ -72,12 +76,20 @@ def test_gamepass_embeds_chunk_large_lists_within_limits():
         for i in range(30)
     ]
     embeds = E.gamepass_embeds("leaving", entries, {"title": "Wave", "url": "https://news.xbox.com/x"})
-    assert len(embeds) == 3
-    assert all(len(e.fields) <= 25 and len(e) <= 6000 for e in embeds)
-    assert embeds[0].url == "https://news.xbox.com/x"
+    assert len(embeds) == 31  # header + one card per game
+    header, cards = embeds[0], embeds[1:]
+    assert header.url == "https://news.xbox.com/x"
+    assert header.author.name == "🎮 XBOX GAME PASS · LEAVING SOON"
+    assert header.title == "30 games leaving Game Pass"
     assert embeds[-1].footer.text.startswith("Xbox Wire")
-    assert embeds[0].author.name == "🎮 XBOX GAME PASS · LEAVING SOON"
-    assert embeds[0].title == "30 games leaving Game Pass"
+    assert len({c.url for c in cards} | {header.url}) == 31  # no shared URLs, so Discord never merges cards
+
+    from gamebot.discord_ui.notifier import build_messages
+
+    payloads = [{"entry": e.__dict__ | {"date": "2026-11-30"}, "article": {"title": "Wave", "url": "https://news.xbox.com/x"}} for e in entries]
+    messages = build_messages("gp_leaving", payloads, _SETTINGS)
+    assert [len(m) for m in messages] == [10, 10, 10, 1]
+    assert all(sum(len(e) for e in m) <= 6000 for m in messages)
 
 
 def test_leaving_reminder_wording():
@@ -87,9 +99,10 @@ def test_leaving_reminder_wording():
         "entries": [{"category": "leaving", "title": "Game D", "date": "2026-12-15", "platforms": ["PC"], "tiers": [], "notes": []}],
         "article": {"title": "Wave", "url": "https://news.xbox.com/x"},
     }
-    [embed] = E.leaving_reminder_embeds(payload)
-    assert embed.title == "⏰ Last chance: leaving in 2 days"
-    assert "15 Dec 2026" in embed.description
+    header, card = E.leaving_reminder_embeds(payload, artwork={"game d": "https://img/d.jpg"})
+    assert header.title == "⏰ Last chance: leaving in 2 days"
+    assert "15 Dec 2026" in header.description
+    assert card.title == "Game D" and card.thumbnail.url == "https://img/d.jpg"
 
 
 def test_date_only_values_are_plain_dates():
@@ -122,3 +135,15 @@ def test_every_game_pass_post_type_shares_the_green_identity():
         *E.leaving_reminder_embeds(payload),
     ]
     assert {e.color for e in embeds} == {E.GAMEPASS_COLOR}
+
+
+def test_coming_soon_post_has_a_cover_per_game():
+    entries = [
+        GamePassEntry("upcoming", "Hela: of Mice & Magic", date(2026, 12, 1), "December 1", ("PC",), ("Game Pass Ultimate",)),
+        GamePassEntry("upcoming", "Unknown Game", date(2026, 12, 2), "December 2", ("PC",)),
+    ]
+    art = {"hela of mice and magic": "https://img/hela.jpg"}
+    header, hela, unknown = E.gamepass_embeds("upcoming", entries, {"title": "Wave", "url": "https://news.xbox.com/w"}, artwork=art)
+    assert header.author.name == "🎮 XBOX GAME PASS · COMING SOON"
+    assert hela.thumbnail.url == "https://img/hela.jpg"
+    assert unknown.thumbnail.url is None  # no picture rather than a wrong one

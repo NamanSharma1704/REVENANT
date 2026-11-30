@@ -28,11 +28,14 @@ from gamebot.config import Settings
 from gamebot.db import Repository
 from gamebot.discord_ui import embeds as E
 from gamebot.models import deal_from_dict, epic_from_dict
+from gamebot.textutil import normalize_title
 
 log = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 5
 WAIT_FOR_CHANNEL_HOURS = 24
+# Game Pass posts wait this long at most for cover-art lookups to finish, then post anyway.
+WAIT_FOR_ARTWORK_MINUTES = 10
 NO_MENTIONS = discord.AllowedMentions.none()
 
 # notification kind -> guild_settings feed name
@@ -83,8 +86,21 @@ def is_stale(kind: str, payload: dict[str, Any], now: datetime, today: date) -> 
     return False
 
 
+def game_titles(kind: str, payloads: list[dict[str, Any]]) -> set[str]:
+    """Normalised titles of the games in Game Pass notifications (empty for other kinds)."""
+    if kind == "gp_leaving_reminder":
+        return {normalize_title(e["title"]) for p in payloads for e in p.get("entries", [])}
+    if kind.startswith("gp_"):
+        return {normalize_title(p["entry"]["title"]) for p in payloads if p.get("entry")}
+    return set()
+
+
 def build_messages(
-    kind: str, payloads: list[dict[str, Any]], settings: Settings, today: date | None = None
+    kind: str,
+    payloads: list[dict[str, Any]],
+    settings: Settings,
+    today: date | None = None,
+    artwork: dict[str, str] | None = None,
 ) -> list[list[discord.Embed]]:
     """Turn one notification group into Discord messages (each a list of at most 10 embeds)."""
     if kind in ("epic_current", "epic_upcoming"):
@@ -92,9 +108,9 @@ def build_messages(
     elif kind == "deal":
         embeds = [E.deal_embed(deal_from_dict(p), settings.show_usd_reference) for p in payloads]
     elif kind == "gp_leaving_reminder":
-        embeds = [e for p in payloads for e in E.leaving_reminder_embeds(p, today)]
+        embeds = [e for p in payloads for e in E.leaving_reminder_embeds(p, today, artwork)]
     elif kind in ("gp_added", "gp_upcoming", "gp_leaving"):
-        embeds = E.gamepass_notification(kind, payloads)
+        embeds = E.gamepass_notification(kind, payloads, artwork)
     else:
         raise ValueError(f"Unknown notification kind {kind!r}")
     return [embeds[i : i + 10] for i in range(0, len(embeds), 10)]
@@ -183,8 +199,19 @@ class Notifier:
             await self.repo.finish_notifications(ids, now, dispatched=True)
             return 0
 
+        payloads = [r["payload"] for r in rows]
+        artwork: dict[str, str] = {}
+        titles = game_titles(kind, payloads)
+        if titles:
+            status = await self.repo.artwork_status(sorted(titles))
+            artwork = {title: url for title, (_, url) in status.items() if url}
+            lookups_pending = any(not checked for checked, _ in status.values())
+            oldest = min(datetime.fromisoformat(r["created_at"]) for r in rows)
+            if lookups_pending and now - oldest < timedelta(minutes=WAIT_FOR_ARTWORK_MINUTES):
+                return 0  # cover art is still being looked up; post with pictures shortly
+
         try:
-            messages = build_messages(kind, [r["payload"] for r in rows], self.settings, today)
+            messages = build_messages(kind, payloads, self.settings, today, artwork)
         except Exception:
             log.exception("Could not build %s notification(s) %s; dropping", kind, ids)
             await self.repo.finish_notifications(ids, now, dispatched=True)

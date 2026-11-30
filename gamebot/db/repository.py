@@ -466,6 +466,18 @@ class Repository:
         )
         return [dict(r) for r in rows]
 
+    async def artwork_status(self, norm_titles: list[str]) -> dict[str, tuple[bool, str | None]]:
+        """normalised title -> (lookup done, image url). Titles with no entries are left out."""
+        if not norm_titles:
+            return {}
+        marks = ",".join("?" for _ in norm_titles)
+        rows = await self.db.fetchall(
+            f"""SELECT norm_title, MAX(image_checked) AS checked, MAX(image_url) AS url
+                FROM gamepass_entries WHERE norm_title IN ({marks}) GROUP BY norm_title""",
+            norm_titles,
+        )
+        return {r["norm_title"]: (bool(r["checked"]), r["url"]) for r in rows}
+
     async def set_artwork(self, norm_title: str, image_url: str | None) -> None:
         """Store a game's art on all its entries and mark the lookup done (even if nothing was found)."""
         await self.db.execute(

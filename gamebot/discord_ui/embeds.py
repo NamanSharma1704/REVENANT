@@ -5,7 +5,8 @@ busy channel, by three cues:
 
     Epic freebies   gold stripe   "🎁 EPIC GAMES · FREE NOW"     big banner image
     Steam deals     blue stripe   "🏷️ STEAM DEAL"                compact card, small thumbnail
-    Xbox Game Pass  green stripe  "🎮 XBOX GAME PASS · ..."      list of games
+    Xbox Game Pass  green stripe  "🎮 XBOX GAME PASS · ..."      header, then one card per game
+                                                                  with a small cover thumbnail
 
 The colours are distinct from each other and readable in light and dark mode;
 they are inspired by, not copied from, each store's branding.
@@ -28,7 +29,7 @@ from typing import Any
 import discord
 
 from gamebot.models import Deal, EpicFreeGame, GamePassEntry, PriceQuote
-from gamebot.textutil import truncate
+from gamebot.textutil import normalize_title, truncate
 
 EPIC_COLOR = discord.Color.from_rgb(245, 184, 61)  # gold
 DEALS_COLOR = discord.Color.from_rgb(59, 142, 234)  # blue
@@ -40,7 +41,6 @@ EPIC_LABEL = "🎁 EPIC GAMES"
 DEAL_ICON = "🏷️"
 GAMEPASS_LABEL = "🎮 XBOX GAME PASS"
 
-MAX_FIELDS = 12  # per embed; keeps messages well under Discord's 6000 character budget
 OFFER_TYPES = {"BASE_GAME": None, "ADD_ON": "Add-on", "BUNDLE": "Bundle", "DLC": "DLC", "EDITION": "Edition"}
 
 
@@ -216,6 +216,28 @@ _GP_STYLE = {
 }
 
 
+def _card_url(base: str | None, title: str) -> str | None:
+    """A per-game link. Discord merges embeds of one message that share a URL, which
+    would hide all but the first card, so each card gets its own fragment."""
+    if not base:
+        return None
+    slug = normalize_title(title).replace(" ", "-") or "game"
+    return f"{base.split('#')[0]}#{slug}"
+
+
+def game_card(entry: GamePassEntry, category: str, article_url: str | None, artwork_url: str | None) -> discord.Embed:
+    """One game: name (linking to the announcement), dates and tiers, small cover thumbnail."""
+    card = discord.Embed(
+        title=truncate(entry.title, 256),
+        url=_card_url(article_url, entry.title),
+        description=_entry_line(entry, category),
+        color=GAMEPASS_COLOR,
+    )
+    if artwork_url:
+        card.set_thumbnail(url=artwork_url)
+    return card
+
+
 def gamepass_embeds(
     category: str,
     entries: list[GamePassEntry],
@@ -223,28 +245,30 @@ def gamepass_embeds(
     *,
     title: str | None = None,
     description: str | None = None,
+    artwork: dict[str, str] | None = None,
 ) -> list[discord.Embed]:
-    """One or more embeds listing games of one category (fields chunked to stay in limits)."""
+    """A header card, then one card per game with its cover art (``artwork``: normalised title -> url).
+
+    The notifier splits the result into messages of at most 10 embeds.
+    """
     label, default_title = _GP_STYLE[category]
-    chunks = [entries[i : i + MAX_FIELDS] for i in range(0, len(entries), MAX_FIELDS)] or [[]]
-    embeds = []
-    for index, chunk in enumerate(chunks):
-        embed = discord.Embed(color=GAMEPASS_COLOR)
-        if index == 0:
-            embed.set_author(name=f"{GAMEPASS_LABEL} · {label}")
-            embed.title = truncate(title or default_title(len(entries)), 256)
-            if article and article.get("url"):
-                embed.url = article["url"]
-            embed.description = description or "Confirmed by the official Xbox Wire announcement."
-        for entry in chunk:
-            embed.add_field(name=truncate(entry.title, 256), value=_entry_line(entry, category), inline=False)
-        if index == len(chunks) - 1 and article:
-            embed.set_footer(text=truncate(f"Xbox Wire · {article.get('title')}", 2048))
-        embeds.append(embed)
+    article_url = (article or {}).get("url")
+    header = discord.Embed(
+        title=truncate(title or default_title(len(entries)), 256),
+        url=article_url or None,
+        description=description or "Confirmed by the official Xbox Wire announcement.",
+        color=GAMEPASS_COLOR,
+    )
+    header.set_author(name=f"{GAMEPASS_LABEL} · {label}")
+    artwork = artwork or {}
+    cards = [game_card(e, category, article_url, artwork.get(normalize_title(e.title))) for e in entries]
+    embeds = [header, *cards]
+    if article:
+        embeds[-1].set_footer(text=truncate(f"Xbox Wire · {article.get('title')}", 2048))
     return embeds
 
 
-def gamepass_notification(kind: str, payloads: list[dict[str, Any]]) -> list[discord.Embed]:
+def gamepass_notification(kind: str, payloads: list[dict[str, Any]], artwork: dict[str, str] | None = None) -> list[discord.Embed]:
     """Combine queued Game Pass notifications of one group into embeds."""
     from gamebot.models import entry_from_dict
 
@@ -258,10 +282,12 @@ def gamepass_notification(kind: str, payloads: list[dict[str, Any]]) -> list[dis
         description = "Released on Game Pass today, per the official dates in the Xbox Wire announcement."
     elif category == "leaving":
         description = "Officially announced as leaving the Game Pass library. Play them while you can."
-    return gamepass_embeds(category, entries, article, title=title, description=description)
+    return gamepass_embeds(category, entries, article, title=title, description=description, artwork=artwork)
 
 
-def leaving_reminder_embeds(payload: dict[str, Any], today: date | None = None) -> list[discord.Embed]:
+def leaving_reminder_embeds(
+    payload: dict[str, Any], today: date | None = None, artwork: dict[str, str] | None = None
+) -> list[discord.Embed]:
     """Departure reminder. Pass ``today`` so the wording matches the day it is actually posted."""
     from gamebot.models import entry_from_dict
 
@@ -277,6 +303,7 @@ def leaving_reminder_embeds(payload: dict[str, Any], today: date | None = None) 
         payload.get("article"),
         title=f"⏰ Last chance: leaving {when}",
         description=f"These games leave the Game Pass library on **{fmt_date(payload['leave_date'])}**.",
+        artwork=artwork,
     )
 
 
@@ -296,28 +323,15 @@ def article_embed(row: dict[str, Any]) -> discord.Embed:
 
 
 def entry_rows_to_pages(category: str, rows: list[dict[str, Any]], per_page: int = 5) -> list[list[discord.Embed]]:
-    """Paginate stored Game Pass entries for slash commands: one compact card per game.
-
-    Each card has the game's cover art as a small thumbnail when one was found
-    (see gamebot.integrations.artwork); the card title links to the official
-    Xbox Wire announcement.
-    """
+    """Paginate stored Game Pass entries for slash commands: one card per game with its cover."""
     from gamebot.services.gamepass_service import entry_from_row
 
     pages = []
     for start in range(0, len(rows), per_page):
-        page = []
-        for row in rows[start : start + per_page]:
-            entry = entry_from_row(row)
-            card = discord.Embed(
-                title=truncate(entry.title, 256),
-                url=row.get("article_url") or None,
-                description=_entry_line(entry, category),
-                color=GAMEPASS_COLOR,
-            )
-            if row.get("artwork_url"):
-                card.set_thumbnail(url=row["artwork_url"])
-            page.append(card)
+        page = [
+            game_card(entry_from_row(row), category, row.get("article_url"), row.get("artwork_url"))
+            for row in rows[start : start + per_page]
+        ]
         page[-1].set_footer(text="Source: Xbox Wire announcements · Titles link to the announcement")
         pages.append(page)
     return pages
