@@ -371,5 +371,50 @@ async def test_leaves_when_everyone_else_leaves(fake_audio, monkeypatch):
     assert "everyone else left" in final.edits[-1]["embed"].description
 
 
+async def test_health_reports_voice_state_without_song_names(fake_audio):
+    voice = FakeVoice(play_seconds=30)
+    manager, player = _player(voice)
+    player.queue.add(_tracks("secret song title", duration=300))
+    player.ensure_running()
+    await _until(lambda: voice.played)
+    health = manager.health()
+    [session] = health["sessions"]
+    assert session["connected"] and session["playing"] and session["has_song"] and session["audio_from"] == "YouTube"
+    assert "secret song title" not in str(health)
+    await manager.stop(1, None)
+
+
+def test_tracked_voice_client_counts_packets_and_unencrypted_frames():
+    from gamebot.music.voice import TrackedVoiceClient
+
+    client = TrackedVoiceClient.__new__(TrackedVoiceClient)  # no real connection needed
+    client.packets_sent = client.packets_failed = client.frames_without_e2ee = 0
+    client.last_send_error = None
+    sent = []
+
+    class State:
+        dave_protocol_version, can_encrypt, dave_session = 1, False, None
+
+        def send_packet(self, packet):
+            if packet == b"fail":
+                raise OSError("Network is unreachable")
+            sent.append(packet)
+
+    state = State()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(discord.VoiceClient, "create_connection_state", lambda self: state)
+        wrapped = TrackedVoiceClient.create_connection_state(client)
+    wrapped.send_packet(b"ok")
+    with pytest.raises(OSError):
+        wrapped.send_packet(b"fail")
+    assert client.packets_sent == 1 and client.packets_failed == 1 and "unreachable" in client.last_send_error
+
+    client._connection = state
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(discord.VoiceClient, "_get_voice_packet", lambda self, data: data)
+        client._get_voice_packet(b"frame")
+    assert client.frames_without_e2ee == 1
+
+
 async def _record(store, kwargs):
     store.append(kwargs)

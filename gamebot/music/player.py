@@ -22,6 +22,7 @@ from gamebot.music.queue import MusicQueue
 from gamebot.music.sources import MusicResolver, spotify_track_artwork
 from gamebot.music.ytdl import deno_path
 from gamebot.music.views import MusicControls, finished_embed, now_playing_embed, queue_pages
+from gamebot.music.voice import TrackedVoiceClient, VoiceLog, voice_diagnostics
 
 if TYPE_CHECKING:
     from discord.ext import commands
@@ -53,6 +54,7 @@ class GuildPlayer:
         self.panel: discord.Message | None = None
         self.loading = False
         self.closed = False
+        self.stream: Stream | None = None  # what is playing now
         self._task: asyncio.Task | None = None
         self._wake = asyncio.Event()
         self._done = asyncio.Event()
@@ -114,9 +116,23 @@ class GuildPlayer:
         else:
             if voice is not None:
                 await voice.disconnect(force=True)
-            voice = await channel.connect(self_deaf=True, timeout=20, reconnect=True)
+            voice = await channel.connect(self_deaf=True, timeout=20, reconnect=True, cls=TrackedVoiceClient)
         self.voice = voice  # type: ignore[assignment]
         self.check_alone()
+
+    def diagnostics(self) -> dict[str, Any]:
+        """Playback and voice state for /healthz (no song names or ids)."""
+        info = voice_diagnostics(self.voice, self.guild)
+        info.update(
+            loading=self.loading,
+            has_song=self.queue.current is not None,
+            elapsed_seconds=round(self.elapsed),
+            audio_from=self.stream.via if self.stream else None,
+            opus_passthrough=self.stream.is_opus if self.stream else None,
+            queued=len(self.queue.upcoming),
+            card_posted=self.panel is not None,
+        )
+        return info
 
     def check_alone(self) -> None:
         """Leave a couple of minutes after the last listener leaves; stay if someone comes back."""
@@ -242,6 +258,7 @@ class GuildPlayer:
         if self.voice is None or not self.voice.is_connected():
             return
 
+        self.stream = stream
         track.played_via = stream.via
         track.duration = track.duration or stream.duration
         track.artwork = track.artwork or stream.artwork
@@ -402,6 +419,7 @@ class MusicManager:
         self.resolver = MusicResolver(http)
         self.players: dict[int, GuildPlayer] = {}
         self.idle_seconds = max(30.0, idle_minutes * 60)
+        self.voice_log = VoiceLog.install()
         self.self_test: dict[str, Any] = {"ok": None, "status": "waiting"}
         self.last_problem: str | None = None
         self._self_test_task: asyncio.Task | None = None
@@ -427,6 +445,8 @@ class MusicManager:
             "js_runtime": deno_path() is not None,
             "self_test": self.self_test,
             "last_problem": self.last_problem,
+            "sessions": [player.diagnostics() for player in self.players.values()],
+            "voice_log": list(self.voice_log.lines),
         }
 
     def get(self, guild_id: int | None) -> GuildPlayer | None:
