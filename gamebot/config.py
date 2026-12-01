@@ -6,6 +6,7 @@ sensible, documented defaults.
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -171,7 +172,11 @@ def _keep_alive_url() -> str | None:
     # Render sets RENDER_EXTERNAL_URL (e.g. https://myapp.onrender.com) on web services.
     url = _str("KEEP_ALIVE_URL") or _str("RENDER_EXTERNAL_URL")
     if not url:
-        raise ConfigError("KEEP_ALIVE is true but neither KEEP_ALIVE_URL nor RENDER_EXTERNAL_URL is set")
+        # Not on Render (e.g. the same .env on a PC, which never sleeps): nothing to ping, so stay off.
+        logging.getLogger(__name__).warning(
+            "KEEP_ALIVE is true but neither KEEP_ALIVE_URL nor RENDER_EXTERNAL_URL is set; keep-alive is off"
+        )
+        return None
     return url.rstrip("/")
 
 

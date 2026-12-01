@@ -71,9 +71,9 @@ def test_example_env_file_is_safe_to_import_into_render(monkeypatch, tmp_path):
         assert key not in values, f"{key} must stay commented out in .env.example"
 
 
-def test_keep_alive_needs_a_url(monkeypatch):
-    with pytest.raises(ConfigError):
-        _load(monkeypatch, KEEP_ALIVE="true")
+def test_keep_alive_without_a_url_is_off(monkeypatch):
+    # The same .env works on a PC: Render always provides RENDER_EXTERNAL_URL, a PC has nothing to ping.
+    assert _load(monkeypatch, KEEP_ALIVE="true").keep_alive_url is None
 
 
 # ------------------------------------------------------------------ /healthz
