@@ -40,11 +40,19 @@ log = logging.getLogger(__name__)
 
 __all__ = ["find_stream", "ffmpeg_options", "ffmpeg_path", "is_youtube", "wait_until_ready", "check_playback"]
 
-# Other YouTube apps yt-dlp can pose as, tried in turn when YouTube refuses a request or an audio link.
+# YouTube apps yt-dlp poses as, tried in order until one gives a link YouTube lets us play.
+# visionos first: it gives the best Opus stream (format 251, passed to Discord untouched) without
+# YouTube's JavaScript challenge, so it is also the cheapest. None means yt-dlp's default apps
+# (tv_samsung + visionos, Opus too). The rest only offer AAC, which has to be re-encoded to Opus.
 # Checked on 30 Nov 2026 (yt-dlp 2026.11.23): each gives audio FFmpeg can play. ios_producer has
-# audio-only streams; the others give 360p video whose sound is used. "tv" failed outright,
+# audio-only streams; tv_simply and mweb give 360p video whose sound is used. "tv" failed outright,
 # android_vr links were refused (403) and web_embedded/web_safari only offered heavy 1080p streams.
-RETRY_CLIENTS: tuple[tuple[str, ...], ...] = (("ios_producer",), ("tv_simply",), ("mweb",))
+APP_ORDER: tuple[tuple[str, ...] | None, ...] = (("visionos",), None, ("ios_producer",), ("tv_simply",), ("mweb",))
+# FFmpeg reads the song at most this much faster than real time, after a short head start. Without a
+# limit it decodes (and when needed re-encodes) several seconds at once when a song starts, which on
+# Render's 0.15 CPU froze the audio for about 0.7 s every time. Spread out, the same work fits.
+READ_RATE = 1.2
+READ_HEAD_START_SECONDS = 1
 # When YouTube refuses the server outright, leave it alone for a while instead of deepening the block.
 YOUTUBE_COOLDOWN_SECONDS = 5 * 60
 # A YouTube Music result this much longer or shorter than the original is probably another version.
@@ -61,9 +69,15 @@ class YouTubeAccess:
     """How YouTube is treating this server (shown in /healthz)."""
 
     blocked_until: float = 0.0  # time.monotonic()
-    rescued: int = 0  # songs that played only because another YouTube app was tried
+    served_by: dict[str, int] = dataclasses.field(default_factory=dict)  # app type -> songs it served
+    re_encoded: int = 0  # songs that came as AAC and had to be re-encoded to Opus
     blocks: int = 0  # times YouTube refused the server outright
     last_error: str | None = None
+
+    @property
+    def rescued(self) -> int:
+        """Songs served by an AAC-only app because the Opus apps were refused."""
+        return sum(n for app, n in self.served_by.items() if app not in ("visionos", "default"))
 
     @property
     def blocked(self) -> bool:
@@ -78,7 +92,8 @@ class YouTubeAccess:
     def health(self) -> dict[str, Any]:
         return {
             "paused_for_seconds": max(0, round(self.blocked_until - time.monotonic())),
-            "rescued_by_other_app": self.rescued,
+            "served_by": dict(self.served_by),
+            "re_encoded": self.re_encoded,
             "times_refused": self.blocks,
         }
 
@@ -234,7 +249,8 @@ async def youtube_audio(url: str) -> Stream:
 async def _youtube_audio_via(url: str, proxy: str | None) -> Stream:
     bot_error: BotCheckError | None = None
     refused_links = 0
-    for clients in (None, *RETRY_CLIENTS):
+    for clients in APP_ORDER:
+        app = "+".join(clients) if clients else "default"
         try:
             info = await ytdl_extract(url, audio=True, clients=clients, proxy=proxy)
         except BotCheckError as exc:
@@ -243,17 +259,18 @@ async def _youtube_audio_via(url: str, proxy: str | None) -> Stream:
         except SourceError:
             if clients is None:
                 raise  # removed, private, region-locked...: other apps won't change that
-            continue
+            continue  # e.g. "made for kids" videos, which visionos can't play
         stream = stream_from_info(info, "YouTube")
         stream.proxy = proxy
         await wait_until_ready(stream)
         if await link_works(stream):
-            if clients:
-                YOUTUBE.rescued += 1
-                log.info("YouTube audio worked when asked as %s", "+".join(clients))
+            YOUTUBE.served_by[app] = YOUTUBE.served_by.get(app, 0) + 1
+            if not stream.is_opus:
+                YOUTUBE.re_encoded += 1
+                log.info("YouTube only gave AAC (via %s); re-encoding to Opus", app)
             return stream
         refused_links += 1
-        log.info("YouTube refused the audio link given to %s", "+".join(clients) if clients else "the default apps")
+        log.info("YouTube refused the audio link given to %s", app)
     if bot_error is not None and not refused_links:
         raise _ServerRefused(bot_error)
     raise SourceError("YouTube refused to stream this song")
@@ -336,6 +353,7 @@ async def find_stream(track: Track) -> Stream:
 def ffmpeg_options(stream: Stream) -> dict[str, Any]:
     """Arguments for discord.FFmpegOpusAudio. Opus is copied, not re-encoded, to save CPU."""
     before = "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+    before += f" -readrate {READ_RATE} -readrate_initial_burst {READ_HEAD_START_SECONDS}"
     if stream.proxy:
         before += " -http_proxy " + shlex.quote(stream.proxy)  # the link only works from the tunnel's address
     if stream.headers:

@@ -48,8 +48,10 @@ class FakeYouTube:
             raise SourceError("[youtube] x: Video unavailable")
         if app in self.refused_apps:
             raise BotCheckError(BOT_WALL)
-        return {"url": f"https://rr1.googlevideo.com/{app}", "acodec": "opus", "ext": "webm",
-                "duration": self.lengths.get(url, 189), "extractor_key": "Youtube", "title": "Song"}
+        opus = app in ("visionos", "default")
+        return {"url": f"https://rr1.googlevideo.com/{app}", "acodec": "opus" if opus else "mp4a.40.2",
+                "ext": "webm" if opus else "m4a", "duration": self.lengths.get(url, 189),
+                "extractor_key": "Youtube", "title": "Song"}
 
 
 @pytest.fixture
@@ -82,7 +84,7 @@ async def test_original_comes_from_youtube_music_through_the_tunnel(monkeypatch,
     ]))
     stream = await audio.find_stream(_memories())
     assert stream.via == "YouTube" and stream.proxy == PROXY
-    assert ("https://music.youtube.com/watch?v=orig", "default", PROXY) in fake.calls
+    assert ("https://music.youtube.com/watch?v=orig", "visionos", PROXY) in fake.calls
     assert not any(url.startswith("ytsearch") for url, _, _ in fake.calls)
 
 
@@ -121,16 +123,26 @@ def test_title_matching():
 
 # ------------------------------------------------------------------ refusals
 
-async def test_a_refused_audio_link_is_retried_as_another_app(monkeypatch, links):
-    links.add("default")  # e.g. "Treat You Better": the default apps' link 403s even from home
+async def test_visionos_serves_opus_first(monkeypatch, links):
     fake = _use(monkeypatch, FakeYouTube())
     stream = await audio.find_stream(Track(title="x", playable_url="https://www.youtube.com/watch?v=t"))
-    assert stream.url.endswith("/ios_producer") and audio.YOUTUBE.rescued == 1
-    assert [app for url, app, _ in fake.calls] == ["default", "ios_producer"]
+    assert stream.is_opus and stream.url.endswith("/visionos")  # passed to Discord untouched
+    assert [app for url, app, _ in fake.calls] == ["visionos"]
+    assert audio.YOUTUBE.served_by == {"visionos": 1} and audio.YOUTUBE.re_encoded == 0
+
+
+async def test_a_refused_audio_link_is_retried_as_another_app(monkeypatch, links):
+    links.update({"visionos", "default"})  # e.g. "Treat You Better": the Opus apps' links 403
+    fake = _use(monkeypatch, FakeYouTube())
+    stream = await audio.find_stream(Track(title="x", playable_url="https://www.youtube.com/watch?v=t"))
+    assert stream.url.endswith("/ios_producer") and not stream.is_opus
+    assert [app for url, app, _ in fake.calls] == ["visionos", "default", "ios_producer"]
+    assert audio.YOUTUBE.rescued == 1 and audio.YOUTUBE.re_encoded == 1
+    assert audio.YOUTUBE.health()["served_by"] == {"ios_producer": 1}
 
 
 async def test_full_refusal_stops_and_leaves_youtube_alone(monkeypatch, links):
-    fake = _use(monkeypatch, FakeYouTube(refused_apps={"default", "ios_producer", "tv_simply", "mweb"}))
+    fake = _use(monkeypatch, FakeYouTube(refused_apps={"visionos", "default", "ios_producer", "tv_simply", "mweb"}))
     track = Track(title="x", playable_url="https://www.youtube.com/watch?v=t")
     with pytest.raises(BotCheckError, match="refusing this server"):
         await audio.find_stream(track)
@@ -159,7 +171,7 @@ async def test_unavailable_videos_are_not_retried(monkeypatch, links):
     fake = _use(monkeypatch, FakeYouTube())
     with pytest.raises(SourceError, match="unavailable"):
         await audio.find_stream(Track(title="x", playable_url="https://www.youtube.com/watch?v=unavailable"))
-    assert len(fake.calls) == 1
+    assert [app for _, app, _ in fake.calls] == ["visionos", "default"]  # the default apps decide
 
 
 async def test_pasted_soundcloud_links_play_but_previews_are_refused(monkeypatch, links):
@@ -207,6 +219,14 @@ def test_ffmpeg_streams_youtube_audio_through_the_same_proxy():
     args = shlex.split(opts["before_options"])
     assert args[args.index("-http_proxy") + 1] == PROXY
     assert "-http_proxy" not in audio.ffmpeg_options(Stream(url="https://cf-media.sndcdn.com/a.mp3"))["before_options"]
+
+
+def test_ffmpeg_reads_at_a_steady_pace():
+    import shlex
+
+    args = shlex.split(audio.ffmpeg_options(Stream(url="https://rr1.googlevideo.com/a"))["before_options"])
+    assert args[args.index("-readrate") + 1] == "1.2" and args[args.index("-readrate_initial_burst") + 1] == "1"
+    assert args.index("-readrate") < len(args)  # an input option, placed before -i by discord.py
 
 
 def test_youtube_hosts():
