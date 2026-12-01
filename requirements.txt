@@ -10,5 +10,6 @@ python-dotenv==1.2.4
 tzdata==2026.6
 
 # Music player
+pillow==13.0.0  # draws the Now Playing banner (gamebot/music/card.py)
 yt-dlp[default]==2026.11.23  # reads YouTube, SoundCloud and most media sites
 deno==2.9.8  # JavaScript runtime yt-dlp needs for YouTube (FFmpeg comes from the Docker image)

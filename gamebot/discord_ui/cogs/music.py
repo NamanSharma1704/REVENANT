@@ -7,6 +7,7 @@ can see what is on and control it.
 
 from __future__ import annotations
 
+import io
 from typing import TYPE_CHECKING, Literal
 
 import discord
@@ -19,7 +20,8 @@ from gamebot.http import SourceError
 from gamebot.music.player import GuildPlayer, MusicManager
 from gamebot.music.queue import LOOP_LABELS
 from gamebot.music.sources import UnsupportedLink
-from gamebot.music.views import MusicControls, added_embed, now_playing_embed, queue_pages
+from gamebot.music.card import CARD_FILENAME
+from gamebot.music.views import ControlButton, added_embed, queue_pages
 from gamebot.textutil import truncate
 
 if TYPE_CHECKING:
@@ -53,12 +55,13 @@ class Music(commands.Cog):
 
     async def cog_load(self) -> None:
         self.bot.music = self.manager
-        self.bot.add_view(MusicControls(self.manager))  # cards from before a restart still answer
+        self.bot.add_dynamic_items(ControlButton)  # player buttons, also on cards from before a restart
         self.manager.start_warp(self.bot.settings.database_path.parent / "warp")
         self.manager.start_worker()
         self.manager.start_self_test()
 
     async def cog_unload(self) -> None:
+        self.bot.remove_dynamic_items(ControlButton)
         await self.manager.close_all("The bot restarted. Start the music again with `/play`.")
 
     async def _controller(self, interaction: discord.Interaction) -> GuildPlayer | None:
@@ -261,17 +264,10 @@ class Music(commands.Cog):
         if player is None or player.queue.current is None:
             await interaction.response.send_message(NOTHING_PLAYING, ephemeral=True)
             return
-        embed = now_playing_embed(
-            player.queue.current,
-            elapsed=player.elapsed,
-            paused=player.paused,
-            loop=player.queue.loop,
-            up_next=player.queue.peek(),
-            queue_count=len(player.queue.upcoming),
-            queue_seconds=player.queue.seconds_left(),
-            loading=player.loading,
-        )
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        banner = player.queue.current.banner
+        files = [discord.File(io.BytesIO(banner), filename=CARD_FILENAME)] if banner else []
+        view = player.render(banner=bool(files), controls=False)  # the buttons live on the channel's card
+        await interaction.response.send_message(view=view, files=files, ephemeral=True)
 
 
 async def setup(bot: GameBot) -> None:

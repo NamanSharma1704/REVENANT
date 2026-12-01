@@ -34,6 +34,8 @@ class Track:
     # Filled in when the audio is found (e.g. "YouTube" when a Spotify track plays via YouTube).
     played_via: str | None = None
     uid: int = field(default=0, compare=False)
+    # The Now Playing banner (JPEG), drawn when the song's audio is prepared.
+    banner: bytes | None = field(default=None, compare=False, repr=False)
 
     @property
     def search_query(self) -> str:

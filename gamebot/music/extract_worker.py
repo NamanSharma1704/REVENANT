@@ -13,6 +13,7 @@ Protocol, one JSON object per line:
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
@@ -51,6 +52,15 @@ def main() -> None:
         reply: dict[str, Any] = {"id": request.get("id")}
         if request.get("ping"):
             reply["ok"] = True
+        elif "card" in request:  # draw a Now Playing banner (Pillow), returned as base64 JPEG
+            try:
+                from gamebot.music.card import fetch_and_render
+
+                job = request["card"]
+                jpeg = fetch_and_render(job.get("artwork"), job.get("collection"), job["text"])
+                reply.update(ok=True, jpeg=base64.b64encode(jpeg).decode("ascii"))
+            except Exception as exc:
+                reply.update(ok=False, error=str(exc), type=type(exc).__name__)
         else:
             try:
                 with yt_dlp.YoutubeDL(request["opts"]) as ydl:

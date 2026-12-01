@@ -8,6 +8,7 @@ without a gap (YouTube links also need a few seconds before they work).
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import time
 from typing import TYPE_CHECKING, Any
@@ -23,7 +24,8 @@ from gamebot.music.sources import MusicResolver, spotify_track_artwork
 from gamebot.music.warp import start_tunnel, stop_tunnel, tunnel_status
 from gamebot.music.worker import ExtractWorker, get_worker, set_worker, supported as worker_supported
 from gamebot.music.ytdl import BACKGROUND, BotCheckError, deno_path
-from gamebot.music.views import MusicControls, finished_embed, now_playing_embed, queue_pages
+from gamebot.music.card import CARD_FILENAME, make_banner, shaping_available
+from gamebot.music.views import banner_text, finished_card, player_card, queue_pages
 from gamebot.music.voice import TrackedVoiceClient, VoiceLog, cpu_stats, voice_diagnostics, without_ids
 
 if TYPE_CHECKING:
@@ -54,6 +56,7 @@ class GuildPlayer:
         self.voice: discord.VoiceClient | None = None
         self.channel: discord.abc.Messageable | None = None  # where the Now Playing card goes
         self.panel: discord.Message | None = None
+        self._banner_on_panel = False  # whether the posted card carries the song's banner image
         self.loading = False
         self.closed = False
         self.stream: Stream | None = None  # what is playing now
@@ -94,10 +97,11 @@ class GuildPlayer:
         channel = self.voice_channel
         return bool(channel and state and state.channel and state.channel.id == channel.id)
 
-    def render(self) -> tuple[discord.Embed, MusicControls]:
+    def render(self, *, banner: bool | None = None, controls: bool = True) -> discord.ui.LayoutView:
+        """The player card for the current song. `banner`: whether the message carries the banner image."""
         track = self.queue.current
         assert track is not None
-        embed = now_playing_embed(
+        return player_card(
             track,
             elapsed=self.elapsed,
             paused=self.paused,
@@ -106,8 +110,9 @@ class GuildPlayer:
             queue_count=len(self.queue.upcoming),
             queue_seconds=self.queue.seconds_left(),
             loading=self.loading,
+            banner=self._banner_on_panel if banner is None else banner,
+            controls=controls,
         )
-        return embed, MusicControls(self.manager, paused=self.paused, loop=self.queue.loop)
 
     # ------------------------------------------------------------ voice
 
@@ -341,7 +346,21 @@ class GuildPlayer:
 
     async def _fetch(self, track: Track) -> tuple[Stream, float]:
         await self._ensure_artwork(track)
-        return await find_stream(track), time.monotonic()
+        stream = await find_stream(track)
+        track.played_via = stream.via
+        track.artwork = track.artwork or stream.artwork
+        await self._prepare_banner(track)
+        return stream, time.monotonic()
+
+    async def _prepare_banner(self, track: Track) -> None:
+        """Draw the song's banner once (in the rationed helper when this is the next song)."""
+        if track.banner is not None:
+            return
+        collection_art = track.collection.artwork if track.collection else None
+        try:
+            track.banner = await make_banner(track.artwork, collection_art, banner_text(track))
+        except Exception as exc:  # the card works without a banner: title and artist as text
+            log.info("No banner for %r: %s", track.label, exc)
 
     async def _background_fetch(self, track: Track) -> tuple[Stream, float]:
         # This task's yt-dlp calls go to the rationed helper process, so the song that is
@@ -382,7 +401,9 @@ class GuildPlayer:
         """Post the card for a new song at the bottom of the channel, replacing the previous one."""
         if self.channel is None or self.queue.current is None:
             return
-        embed, view = self.render()
+        track = self.queue.current
+        files = [discord.File(io.BytesIO(track.banner), filename=CARD_FILENAME)] if track.banner else []
+        view = self.render(banner=bool(files))
         old, self.panel = self.panel, None
         if old is not None:
             try:
@@ -390,16 +411,23 @@ class GuildPlayer:
             except discord.HTTPException:
                 pass
         try:
-            self.panel = await self.channel.send(embed=embed, view=view, allowed_mentions=NO_MENTIONS)
+            self.panel = await self.channel.send(view=view, files=files, allowed_mentions=NO_MENTIONS)
+            self._banner_on_panel = bool(files)
         except discord.HTTPException as exc:
             log.warning("Cannot post the music card in guild %s: %s", self.guild.id, exc)
 
     async def _update_panel(self) -> None:
         if self.panel is None or self.queue.current is None:
             return
-        embed, view = self.render()
+        track = self.queue.current
         try:
-            await self.panel.edit(embed=embed, view=view)
+            if track.banner and not self._banner_on_panel:  # the banner became ready: add it
+                banner = discord.File(io.BytesIO(track.banner), filename=CARD_FILENAME)
+                await self.panel.edit(view=self.render(banner=True), attachments=[banner],
+                                      allowed_mentions=NO_MENTIONS)
+                self._banner_on_panel = True
+            else:
+                await self.panel.edit(view=self.render(), allowed_mentions=NO_MENTIONS)
         except discord.NotFound:
             self.panel = None
         except discord.HTTPException as exc:
@@ -413,7 +441,8 @@ class GuildPlayer:
             return
         try:
             if message:
-                await self.panel.edit(embed=finished_embed(message), view=None)
+                await self.panel.edit(view=finished_card(message), attachments=[])
+                self._banner_on_panel = False
             else:
                 await self.panel.delete()
         except discord.HTTPException:
@@ -493,6 +522,7 @@ class MusicManager:
             "voice_log": list(self.voice_log.lines),
             "cpu": cpu_stats(),
             "helper": get_worker().health() if get_worker() else {"running": False},
+            "card": {"hindi_text_shaping": shaping_available()},
         }
 
     def get(self, guild_id: int | None) -> GuildPlayer | None:
@@ -555,8 +585,7 @@ class MusicManager:
 
         on_card = interaction.message is not None and player.panel is not None and interaction.message.id == player.panel.id
         if on_card:
-            embed, view = player.render()
-            await interaction.response.edit_message(embed=embed, view=view)
+            await interaction.response.edit_message(view=player.render())
         else:
             await interaction.response.defer()
             await player.refresh_panel()

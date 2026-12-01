@@ -10,9 +10,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# FFmpeg streams music audio to Discord; curl fetches the WARP tools below.
+# FFmpeg streams music audio to Discord; curl fetches the WARP tools below; libfribidi lets
+# Pillow shape Hindi (Devanagari) text on the Now Playing banner.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg curl ca-certificates \
+    && apt-get install -y --no-install-recommends ffmpeg curl ca-certificates libfribidi0 \
     && rm -rf /var/lib/apt/lists/*
 
 # Cloudflare WARP tools for YouTube traffic (see gamebot/music/warp.py): wgcf registers an

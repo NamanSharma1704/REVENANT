@@ -18,6 +18,7 @@ speed when nothing is playing. Pausing needs POSIX signals, so on Windows
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import itertools
 import json
@@ -97,6 +98,15 @@ class ExtractWorker:
     async def ping(self, timeout: float = 60) -> bool:
         reply = await self._request({"ping": True}, timeout)
         return bool(reply.get("ok"))
+
+    async def render_card(self, artwork_url: str | None, collection_url: str | None, text: dict[str, Any]) -> bytes:
+        """Draw a Now Playing banner in the helper (rationed like any background work)."""
+        reply = await self._request(
+            {"card": {"artwork": artwork_url, "collection": collection_url, "text": text}}, REQUEST_TIMEOUT_SECONDS
+        )
+        if not reply.get("ok"):
+            raise WorkerError(reply.get("error") or "the helper process failed")
+        return base64.b64decode(reply["jpeg"])
 
     async def extract(self, url: str, opts: dict[str, Any]) -> dict[str, Any]:
         reply = await self._request({"url": url, "opts": opts}, REQUEST_TIMEOUT_SECONDS)

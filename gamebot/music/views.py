@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 import discord
 
+from gamebot.music.card import CARD_FILENAME, CardText, text_supported
 from gamebot.music.models import Resolved, Track
 from gamebot.music.queue import LOOP_LABELS, MusicQueue
 from gamebot.textutil import truncate
@@ -46,16 +47,25 @@ def source_text(track: Track) -> str:
 
 
 def collection_line(track: Track) -> str | None:
+    """The playlist or album line on the banner: "NeoBEATS by Naman Sharma · 21 of 300"."""
     col = track.collection
     if not col:
         return None
-    line = f"{col.kind.title()}: {col.name}"
+    line = col.name if col.kind == "playlist" else f"{col.kind.title()} · {col.name}"
     if track.position:
-        line += f" · song {track.position} of {col.total or '?'}"
+        line += f" · {track.position} of {col.total or '?'}"
     return line
 
 
-def now_playing_embed(
+def banner_text(track: Track) -> CardText:
+    return CardText(title=track.title, artist=track.artist, source=source_text(track), collection=collection_line(track))
+
+
+def _plain(text: str | None, limit: int) -> str:
+    return discord.utils.escape_markdown(truncate(text, limit)) if text else ""
+
+
+def player_card(
     track: Track,
     *,
     elapsed: float,
@@ -65,41 +75,56 @@ def now_playing_embed(
     queue_count: int,
     queue_seconds: float,
     loading: bool = False,
-) -> discord.Embed:
-    state = "⏳ STARTING" if loading else "⏸ PAUSED" if paused else "▶ NOW PLAYING"
-    embed = discord.Embed(title=truncate(track.title, 256), url=track.url, color=MUSIC_COLOR)
-    embed.set_author(name=f"{state}  ·  {source_text(track)}")
-    lines = [f"by **{truncate(track.artist, 200)}**"] if track.artist else []
-    lines += ["", progress_bar(0 if loading else elapsed, track.duration)]
-    extras = []
+    banner: bool = False,
+    controls: bool = True,
+) -> discord.ui.LayoutView:
+    """The landscape player card: banner image, live progress, details and player buttons in one box.
+
+    `banner` means the message carries the song's banner as an attachment named CARD_FILENAME.
+    The banner holds the title and artist; when it is missing, or the fonts can't draw the
+    title (see card.text_supported), they are written as text instead.
+    """
+    view = discord.ui.LayoutView(timeout=None)
+    box = discord.ui.Container(accent_colour=MUSIC_COLOR)
+    title_in_banner = banner and text_supported(track.title) and text_supported(track.artist)
+    if banner:
+        alt = truncate(f"{track.title} by {track.artist}" if track.artist else track.title, 200)
+        box.add_item(discord.ui.MediaGallery(discord.MediaGalleryItem(f"attachment://{CARD_FILENAME}", description=alt)))
+    if not title_in_banner:
+        title = _plain(track.title, 200)
+        lines = [f"### [{title}]({track.url})" if track.url else f"### {title}"]
+        lines.append(f"by **{_plain(track.artist, 120)}** · {source_text(track)}" if track.artist else source_text(track))
+        if not banner and collection_line(track):
+            lines.append(f"-# {_plain(collection_line(track), 150)}")
+        box.add_item(discord.ui.TextDisplay("\n".join(lines)))
+
+    if loading:
+        status = "⏳ Starting…"
+    else:
+        status = ("⏸ Paused  " if paused else "") + progress_bar(elapsed, track.duration)
+    details = [f"Up next **{_plain(up_next.label, 70)}**" if up_next else "Nothing up next"]
+    if queue_count:
+        details.append(f"{queue_count} song{'s' if queue_count != 1 else ''}"
+                       + (f" · {fmt_duration(queue_seconds)}" if queue_seconds else ""))
     if loop != "off":
-        extras.append(f"🔁 Looping {'this song' if loop == 'track' else 'the queue'}")
-    if extras:
-        lines += ["", " · ".join(extras)]
-    embed.description = "\n".join(lines)
-
-    if track.artwork:
-        embed.set_image(url=track.artwork)  # the song's cover, large
-    col = track.collection
-    if col and col.artwork and col.artwork != track.artwork:
-        embed.set_thumbnail(url=col.artwork)  # the playlist's cover stays visible in the corner
-
-    embed.add_field(name="Up next", value=truncate(up_next.label, 100) if up_next else "Nothing queued", inline=True)
-    queue_value = f"{queue_count} song{'s' if queue_count != 1 else ''}"
-    if queue_seconds:
-        queue_value += f" · {fmt_duration(queue_seconds)}"
-    embed.add_field(name="Queue", value=queue_value if queue_count else "Empty", inline=True)
+        details.append(f"🔁 Looping {'this song' if loop == 'track' else 'the queue'}")
     if track.requester_id:
-        embed.add_field(name="Requested by", value=f"<@{track.requester_id}>", inline=True)
+        details.append(f"<@{track.requester_id}>")
+    if title_in_banner and track.url:
+        details.append(f"[Open in {track.source}]({track.url})")
+    box.add_item(discord.ui.TextDisplay(f"{status}\n-# " + "  ·  ".join(details)))
 
-    footer = collection_line(track)
-    if footer:
-        embed.set_footer(text=truncate(footer, 200), icon_url=col.artwork if col and col.artwork else None)
-    return embed
+    if controls:
+        box.add_item(discord.ui.ActionRow(*(ControlButton(key, paused=paused, loop=loop) for key in PLAYER_ROW)))
+        box.add_item(discord.ui.ActionRow(ControlButton("queue")))
+    view.add_item(box)
+    return view
 
 
-def finished_embed(message: str) -> discord.Embed:
-    return discord.Embed(description=f"⏹ {message}", color=MUSIC_COLOR)
+def finished_card(message: str) -> discord.ui.LayoutView:
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.Container(discord.ui.TextDisplay(f"⏹ {message}"), accent_colour=MUSIC_COLOR))
+    return view
 
 
 def added_embed(resolved: Resolved, added: int, position: int, *, starts_now: bool) -> discord.Embed:
@@ -169,42 +194,39 @@ def queue_pages(queue: MusicQueue, elapsed: float) -> list[list[discord.Embed]]:
 
 # ---------------------------------------------------------------- buttons
 
-CONTROLS = (
-    # key, emoji, label, row
-    ("pause", "⏸", "Pause", 0),
-    ("skip", "⏭", "Skip", 0),
-    ("stop", "⏹", "Stop", 0),
-    ("loop", "🔁", "Loop", 1),
-    ("shuffle", "🔀", "Shuffle", 1),
-    ("queue", "📜", "Queue", 1),
-)
+PLAYER_ROW = ("shuffle", "pause", "skip", "loop", "stop")  # like a music app's transport row
+BUTTONS = {  # key: (emoji, label, style)
+    "shuffle": ("🔀", None, discord.ButtonStyle.secondary),
+    "pause": ("⏸", None, discord.ButtonStyle.primary),
+    "skip": ("⏭", None, discord.ButtonStyle.secondary),
+    "loop": ("🔁", None, discord.ButtonStyle.secondary),
+    "stop": ("⏹", None, discord.ButtonStyle.danger),
+    "queue": ("📜", "Queue", discord.ButtonStyle.secondary),
+}
 
 
-class MusicControls(discord.ui.View):
-    """Buttons under the Now Playing card.
-
-    The custom ids are fixed, so a copy registered at startup (bot.add_view) still
-    answers clicks on cards posted before a restart. Only people listening in the
-    bot's voice channel can use them.
+class ControlButton(discord.ui.DynamicItem[discord.ui.Button], template=r"music:(?P<key>shuffle|pause|skip|loop|stop|queue)"):
+    """A player button. Registered with bot.add_dynamic_items, so cards posted before a
+    restart keep working. Only people listening in the bot's voice channel can use them
+    (checked in MusicManager.handle_button).
     """
 
-    def __init__(self, manager: MusicManager, *, paused: bool = False, loop: str = "off") -> None:
-        super().__init__(timeout=None)
-        self.manager = manager
-        for key, emoji, label, row in CONTROLS:
-            style = discord.ButtonStyle.secondary
-            if key == "pause" and paused:
-                emoji, label, style = "▶", "Resume", discord.ButtonStyle.success
-            elif key == "stop":
-                style = discord.ButtonStyle.danger
-            elif key == "loop" and loop != "off":
-                label, style = f"Loop: {LOOP_LABELS[loop]}", discord.ButtonStyle.success
-            button = discord.ui.Button(custom_id=f"music:{key}", emoji=emoji, label=label, style=style, row=row)
-            button.callback = self._make_callback(key)
-            self.add_item(button)
+    def __init__(self, key: str, *, paused: bool = False, loop: str = "off") -> None:
+        emoji, label, style = BUTTONS[key]
+        if key == "pause" and paused:
+            emoji, style = "▶", discord.ButtonStyle.success
+        elif key == "loop" and loop != "off":
+            label, style = LOOP_LABELS[loop], discord.ButtonStyle.success
+        super().__init__(discord.ui.Button(custom_id=f"music:{key}", emoji=emoji, label=label, style=style))
+        self.key = key
 
-    def _make_callback(self, key: str):
-        async def callback(interaction: discord.Interaction) -> None:
-            await self.manager.handle_button(interaction, key)
+    @classmethod
+    async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match, /) -> ControlButton:
+        return cls(match["key"])
 
-        return callback
+    async def callback(self, interaction: discord.Interaction) -> None:
+        manager: MusicManager | None = getattr(interaction.client, "music", None)
+        if manager is None:
+            await interaction.response.send_message("Music isn't available right now.", ephemeral=True)
+            return
+        await manager.handle_button(interaction, self.key)

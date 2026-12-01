@@ -15,14 +15,35 @@ from gamebot.music.models import Collection, Resolved, Stream, Track
 from gamebot.music.player import MusicManager
 from gamebot.music.queue import MusicQueue
 from gamebot.music.ytdl import BotCheckError
+from gamebot.music.views import MUSIC_COLOR
 from gamebot.music.views import (
-    MusicControls,
+    ControlButton,
     added_embed,
+    finished_card,
     fmt_duration,
-    now_playing_embed,
+    player_card,
     progress_bar,
     queue_pages,
 )
+
+
+def card_parts(view):
+    """Texts, media URLs and buttons inside a player card (a Components V2 layout)."""
+    texts, media, buttons = [], [], []
+
+    def walk(item):
+        if isinstance(item, discord.ui.TextDisplay):
+            texts.append(item.content)
+        elif isinstance(item, discord.ui.MediaGallery):
+            media.extend(i.media.url for i in item.items)
+        elif isinstance(item, ControlButton):
+            buttons.append(item.item)
+        for child in getattr(item, "children", []):
+            walk(child)
+
+    for item in view.children:
+        walk(item)
+    return "\n".join(texts), media, buttons
 
 
 def _tracks(*names, duration=200.0):
@@ -121,28 +142,79 @@ def test_time_and_progress_bar():
     assert "LIVE" in progress_bar(30, None)
 
 
-def test_now_playing_shows_song_art_large_and_playlist_art_small():
+def _song_from_playlist():
     playlist = Collection(name="Today's Top Hits", source="Spotify", url="https://open.spotify.com/playlist/x",
                           artwork="https://i.scdn.co/playlist.jpg", total=50)
-    track = Track(title="Song", artist="Singer", duration=200, artwork="https://i.scdn.co/song.jpg",
-                  url="https://open.spotify.com/track/1", source="Spotify", collection=playlist, position=3,
-                  requester_id=42, played_via="YouTube")
-    embed = now_playing_embed(track, elapsed=50, paused=False, loop="queue", up_next=Track(title="Next"),
-                              queue_count=4, queue_seconds=800)
-    assert embed.image.url == track.artwork and embed.thumbnail.url == playlist.artwork
-    assert "NOW PLAYING" in embed.author.name and "audio from YouTube" in embed.author.name
-    assert embed.footer.text == "Playlist: Today's Top Hits · song 3 of 50" and embed.footer.icon_url == playlist.artwork
-    assert "Looping the queue" in embed.description and "<@42>" in str(embed.fields)
-    paused = now_playing_embed(track, elapsed=50, paused=True, loop="off", up_next=None, queue_count=0, queue_seconds=0)
-    assert "PAUSED" in paused.author.name and paused.fields[0].value == "Nothing queued"
+    return Track(title="Song", artist="Singer", duration=200, artwork="https://i.scdn.co/song.jpg",
+                 url="https://open.spotify.com/track/1", source="Spotify", collection=playlist, position=3,
+                 requester_id=42, played_via="YouTube")
 
 
-def test_album_tracks_do_not_repeat_the_cover_as_thumbnail():
-    album = Collection(name="RAM", source="Apple Music", kind="album", artwork="https://a/600x600bb.jpg", total=13)
-    track = Track(title="Get Lucky", artwork=album.artwork, collection=album, position=8)
-    embed = now_playing_embed(track, elapsed=0, paused=False, loop="off", up_next=None, queue_count=0, queue_seconds=0)
-    assert embed.image.url == album.artwork and embed.thumbnail.url is None
-    assert embed.footer.text.startswith("Album: RAM")
+def test_player_card_is_one_landscape_box():
+    track = _song_from_playlist()
+    view = player_card(track, elapsed=50, paused=False, loop="queue", up_next=Track(title="Next"),
+                       queue_count=4, queue_seconds=800, banner=True)
+    [box] = view.children
+    assert isinstance(box, discord.ui.Container) and box.accent_colour.value == MUSIC_COLOR.value
+    text, media, buttons = card_parts(view)
+    assert media == ["attachment://nowplaying.jpg"]  # the banner carries title, artist, artwork and playlist cover
+    assert "Song" not in text.split("Up next")[0]  # so the title isn't repeated as text
+    assert "`0:50`" in text and "`3:20`" in text and "Up next **Next**" in text
+    assert "4 songs" in text and "Looping the queue" in text and "<@42>" in text
+    assert "[Open in Spotify](https://open.spotify.com/track/1)" in text
+    assert [b.custom_id for b in buttons] == ["music:shuffle", "music:pause", "music:skip", "music:loop", "music:stop", "music:queue"]
+
+
+def test_player_card_without_banner_writes_the_title():
+    track = _song_from_playlist()
+    text, media, _ = card_parts(player_card(track, elapsed=0, paused=False, loop="off", up_next=None,
+                                            queue_count=0, queue_seconds=0, loading=True))
+    assert media == [] and "### [Song](https://open.spotify.com/track/1)" in text
+    assert "by **Singer** · Spotify · audio from YouTube" in text and "Today's Top Hits · 3 of 50" in text
+    assert "Starting" in text and "Nothing up next" in text
+
+
+def test_titles_the_fonts_cannot_draw_go_in_the_text():
+    track = Track(title="\u5922\u3067\u3082", artist="Artist", duration=100, url="https://youtu.be/x")
+    text, media, _ = card_parts(player_card(track, elapsed=0, paused=False, loop="off", up_next=None,
+                                            queue_count=0, queue_seconds=0, banner=True))
+    assert media and "### [\u5922\u3067\u3082](https://youtu.be/x)" in text
+
+
+def test_paused_card_and_finished_card():
+    track = _song_from_playlist()
+    text, _, buttons = card_parts(player_card(track, elapsed=10, paused=True, loop="track", up_next=None,
+                                              queue_count=0, queue_seconds=0, banner=True))
+    pause = next(b for b in buttons if b.custom_id == "music:pause")
+    loop = next(b for b in buttons if b.custom_id == "music:loop")
+    assert "Paused" in text and str(pause.emoji) == "\u25b6" and loop.label == "Song"
+    finished, media, buttons = card_parts(finished_card("Queue finished."))
+    assert "Queue finished." in finished and media == [] and buttons == []
+
+
+async def test_player_buttons_work_after_a_restart():
+    import re
+
+    button = ControlButton("skip")
+    match = re.fullmatch(ControlButton.__discord_ui_compiled_template__, "music:skip")
+    rebuilt = await ControlButton.from_custom_id(None, button.item, match)
+    assert rebuilt.key == "skip" and rebuilt.item.custom_id == "music:skip"
+    assert re.fullmatch(ControlButton.__discord_ui_compiled_template__, "music:nonsense") is None
+
+
+def test_banner_draws_landscape_jpeg():
+    from io import BytesIO
+
+    from PIL import Image
+
+    from gamebot.music.card import CardText, render_card
+
+    art = BytesIO()
+    Image.new("RGB", (600, 600), (200, 40, 90)).save(art, "JPEG")
+    jpeg = render_card(art.getvalue(), CardText("17", "ansh", "Apple Music", "NeoBEATS \u00b7 21 of 300"), art.getvalue())
+    image = Image.open(BytesIO(jpeg))
+    assert image.format == "JPEG" and image.size == (1200, 400) and len(jpeg) < 300_000
+    assert Image.open(BytesIO(render_card(None, CardText("x", None, "YouTube")))).size == (1200, 400)  # no artwork
 
 
 def test_added_card_shows_playlist_cover_big():
@@ -162,14 +234,6 @@ def test_queue_pages_list_ten_per_page():
     assert len(pages) == 3 and "Now playing" in pages[0][0].description
     assert pages[0][0].description.count("\n`") == 10 and "page 3 of 3" in pages[2][0].footer.text
     assert queue_pages(MusicQueue(), 0) == []
-
-
-async def test_controls_survive_restarts_and_reflect_state():
-    view = MusicControls(manager=None, paused=True, loop="track")
-    assert view.is_persistent()
-    ids = {item.custom_id: item for item in view.children}
-    assert set(ids) == {f"music:{k}" for k in ("pause", "skip", "stop", "loop", "shuffle", "queue")}
-    assert ids["music:pause"].label == "Resume" and ids["music:loop"].label == "Loop: Song"
 
 
 # ------------------------------------------------------------------ playback loop with a fake voice connection
@@ -278,7 +342,7 @@ async def test_songs_play_in_order_with_one_card_each(fake_audio):
     assert voice.played == ["stream:one", "stream:two"]
     cards = player.channel.sent
     assert len(cards) == 2 and cards[0].deleted and not cards[1].deleted
-    await _until(lambda: any("Queue finished" in (e.get("embed").description or "") for e in cards[1].edits if e.get("embed")))
+    await _until(lambda: any("Queue finished" in card_parts(e["view"])[0] for e in cards[1].edits if e.get("view")))
     await manager.stop(1, "bye")
     assert voice.disconnected and manager.get(1) is None
 
@@ -303,7 +367,7 @@ async def test_youtube_refusing_the_server_stops_instead_of_skipping_everything(
     await _until(lambda: manager.get(1) is None)
     assert fake_audio == ["refused"] and voice.played == []  # the rest of the queue was not tried one by one
     card = player.channel.sent[0]
-    assert "refusing this server" in card.edits[-1]["embed"].description
+    assert "refusing this server" in card_parts(card.edits[-1]["view"])[0]
     assert voice.disconnected
 
 
@@ -365,7 +429,7 @@ async def test_leaves_when_everyone_else_leaves(fake_audio, monkeypatch):
     player.check_alone()
     await _until(lambda: voice.disconnected and manager.get(1) is None)
     final = player.panel or player.channel.sent[0]
-    assert "everyone else left" in final.edits[-1]["embed"].description
+    assert "everyone else left" in card_parts(final.edits[-1]["view"])[0]
 
 
 async def test_health_reports_voice_state_without_song_names(fake_audio):
