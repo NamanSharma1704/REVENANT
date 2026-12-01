@@ -1,21 +1,28 @@
 """Cloudflare WARP tunnel for the bot's YouTube traffic only.
 
 YouTube answers a hosting provider's data-center address with "confirm you're
-not a bot", but accepted Cloudflare WARP's IPv6 exits when tested on 30 Nov
-2026 (its IPv4 exits were bot-checked). So, when the wgcf and wireproxy tools
-are installed (the Docker image has them), the bot:
+not a bot". Cloudflare WARP exits are shared with many ordinary users, and
+YouTube accepts some of them: on 30 Nov 2026 it accepted WARP's IPv6 exit and
+refused its IPv4 exit through Cloudflare's Manchester location, while through
+Singapore (where Render's server connects) it refused the IPv6 exit. Which
+exit works depends on the location, so the tunnel carries one address family
+at a time (IPv6 first, or WARP_EXIT=ipv4) and switches to the other when
+YouTube refuses the current one. A refused exit is skipped for 30 minutes.
+
+When the wgcf and wireproxy tools are installed (the Docker image has them),
+the bot:
 
 1. registers an anonymous WARP device once with wgcf (no email or login),
-2. writes an IPv6-only WireGuard profile, so lookups and audio always leave
-   from the same accepted address (YouTube binds each audio link to the
-   address that asked for it),
-3. runs wireproxy as a private HTTP proxy on 127.0.0.1 and restarts it if
-   it stops.
+2. writes a single-family WireGuard profile, so lookups and audio always leave
+   from the same address (YouTube binds each audio link to the address that
+   asked for it),
+3. runs wireproxy as a private HTTP proxy on 127.0.0.1 and restarts it if it
+   stops.
 
-Only yt-dlp's YouTube requests and FFmpeg's YouTube audio use the proxy
-(see ytdl.py and audio.py). Discord, the game feeds and Spotify/Apple lookups
-stay direct. Device keys are never logged or shown. YOUTUBE_WARP=off turns
-the tunnel off; without the tools (local development) it is simply skipped.
+Only yt-dlp's YouTube requests and FFmpeg's YouTube audio use the proxy (see
+ytdl.py and audio.py). Discord, the game feeds and Spotify/Apple lookups stay
+direct. Device keys are never logged or shown. YOUTUBE_WARP=off turns the
+tunnel off; without the tools (local development) it is simply skipped.
 """
 
 from __future__ import annotations
@@ -41,6 +48,10 @@ WARP_ENDPOINT = ("engage.cloudflareclient.com", 2408)
 START_TIMEOUT_SECONDS = 30
 RESTART_DELAYS = (5, 15, 60, 300)
 WAIT_FOR_START_SECONDS = 25
+FAMILIES = ("ipv6", "ipv4")
+LABELS = {"ipv6": "IPv6", "ipv4": "IPv4"}
+# After YouTube refuses an exit, don't switch back to it for this long.
+SKIP_REFUSED_EXIT_SECONDS = 30 * 60
 
 _LONG_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{28,}")
 _UUID = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
@@ -57,32 +68,41 @@ def hide_secrets(text: str) -> str:
     return _LONG_TOKEN.sub(lambda m: "<hidden>" if _looks_like_key(m.group()) else m.group(), text)[:300]
 
 
-def ipv6_only(profile: str, endpoint: str | None = None) -> str:
-    """Rewrite a wgcf WireGuard profile so that only IPv6 travels through the tunnel.
+def single_family(profile: str, family: str, endpoint: str | None = None) -> str:
+    """Rewrite a wgcf WireGuard profile so only one address family ("ipv6" or "ipv4") uses the tunnel.
 
     The tunnel itself may run over IPv4 (`endpoint`, an "ip:port" to use instead
     of the host name, since many servers have no IPv6 of their own).
     """
+    v6 = family == "ipv6"
+
+    def keep(address: str) -> bool:
+        return (":" in address) == v6
+
     lines = []
-    has_v6 = False
+    has_address = False
     for line in profile.splitlines():
         key, sep, value = line.partition("=")
         name = key.strip().lower()
         if sep and name == "address":
-            v6 = [a.strip() for a in value.split(",") if ":" in a]
-            has_v6 = has_v6 or bool(v6)
-            line = "Address = " + ", ".join(v6)
+            kept = [a.strip() for a in value.split(",") if keep(a.strip())]
+            has_address = has_address or bool(kept)
+            line = "Address = " + ", ".join(kept)
         elif sep and name == "dns":
-            v6 = [a.strip() for a in value.split(",") if ":" in a] or ["2606:4700:4700::1111"]
-            line = "DNS = " + ", ".join(v6)
+            kept = [a.strip() for a in value.split(",") if keep(a.strip())]
+            line = "DNS = " + ", ".join(kept or (["2606:4700:4700::1111"] if v6 else ["1.1.1.1"]))
         elif sep and name == "allowedips":
-            line = "AllowedIPs = ::/0"
+            line = "AllowedIPs = " + ("::/0" if v6 else "0.0.0.0/0")
         elif sep and name == "endpoint" and endpoint:
             line = f"Endpoint = {endpoint}"
         lines.append(line)
-    if not has_v6:
-        raise ValueError("the WARP profile has no IPv6 address")
+    if not has_address:
+        raise ValueError(f"the WARP profile has no {LABELS[family]} address")
     return "\n".join(lines) + "\n"
+
+
+def ipv6_only(profile: str, endpoint: str | None = None) -> str:
+    return single_family(profile, "ipv6", endpoint)
 
 
 _GO_LOG_TIME = re.compile(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\s+")
@@ -118,18 +138,24 @@ def _endpoint_ipv4() -> str | None:
 class WarpTunnel:
     """Starts and watches the WARP proxy. `proxy` is set only while it works."""
 
-    def __init__(self, state_dir: Path, port: int = PROXY_PORT) -> None:
+    def __init__(self, state_dir: Path, port: int = PROXY_PORT, family: str | None = None) -> None:
         # Absolute, because wgcf runs inside this folder: a relative --config path (DATABASE_PATH is
         # often "data/...") would otherwise point at a folder inside itself that doesn't exist.
         self.state_dir = Path(state_dir).absolute()
         self.port = port
+        first = (family or os.environ.get("WARP_EXIT", "ipv6")).strip().lower()
+        self.family = first if first in FAMILIES else "ipv6"
+        self.refused_at: dict[str, float] = {}  # family -> time.monotonic() YouTube refused it
         self.proxy: str | None = None
         self.state = "not started"
         self.error: str | None = None
         self.colo: str | None = None
         self.restarts = 0
+        self.switches = 0
         self.up_since: float | None = None
         self._settled = asyncio.Event()
+        self._switch_lock = asyncio.Lock()
+        self._restart_requested = False
         self._task: asyncio.Task | None = None
         self._proc: asyncio.subprocess.Process | None = None
 
@@ -166,12 +192,45 @@ class WarpTunnel:
                 await asyncio.wait_for(self._settled.wait(), timeout)
         return self.proxy
 
+    def other_family(self, now: float | None = None) -> str | None:
+        """The exit to try after the current one, unless YouTube refused it recently."""
+        now = time.monotonic() if now is None else now
+        for family in FAMILIES:
+            refused = self.refused_at.get(family)
+            if family != self.family and (refused is None or now - refused > SKIP_REFUSED_EXIT_SECONDS):
+                return family
+        return None
+
+    async def switch_family(self, from_family: str, reason: str) -> bool:
+        """YouTube refused `from_family`: move the tunnel to the other exit. True if it now runs there."""
+        async with self._switch_lock:
+            if self.family != from_family:
+                return await self.wait_settled(START_TIMEOUT_SECONDS + 10) is not None  # someone already switched
+            self.refused_at[from_family] = time.monotonic()
+            target = self.other_family()
+            if target is None or self._task is None:
+                return False
+            log.warning("YouTube refused WARP's %s exit (%s); switching to %s", LABELS[from_family], reason, LABELS[target])
+            self.family = target
+            self.switches += 1
+            self._restart_requested = True
+            self.state, self.proxy = "starting", None
+            self._settled.clear()
+            if self._proc is not None and self._proc.returncode is None:
+                self._proc.terminate()
+        return await self.wait_settled(START_TIMEOUT_SECONDS + 10) is not None
+
     def status(self) -> dict[str, Any]:
+        now = time.monotonic()
         return {
             "state": self.state,
-            "exit": "IPv6" if self.proxy else None,
+            "exit": LABELS[self.family] if self.proxy else None,
             "cloudflare_location": self.colo,
-            "up_for_seconds": round(time.monotonic() - self.up_since) if self.up_since and self.proxy else None,
+            "up_for_seconds": round(now - self.up_since) if self.up_since and self.proxy else None,
+            "youtube_refused": {
+                LABELS[f]: f"{round((now - t) / 60)} min ago" for f, t in self.refused_at.items()
+            },
+            "switches": self.switches,
             "restarts": self.restarts,
             "error": self.error,
         }
@@ -191,14 +250,19 @@ class WarpTunnel:
                 self.state, self.error, self.up_since = "running", None, time.monotonic()
                 self.proxy = f"http://127.0.0.1:{self.port}"
                 failures = 0
-                log.info("WARP tunnel up (IPv6 exit, Cloudflare %s); YouTube traffic goes through it", self.colo)
+                log.info("WARP tunnel up (%s exit, Cloudflare %s); YouTube traffic goes through it",
+                         LABELS[self.family], self.colo)
                 self._settled.set()
                 code = await self._proc.wait()
+                if self._restart_requested:
+                    self._restart_requested = False
+                    continue  # switching exits: start again at once on the new family
                 log.warning("WARP tunnel stopped (exit code %s); restarting", code)
                 self.state = "restarting"
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                self._restart_requested = False
                 self.state, self.error = "failed", hide_secrets(f"{type(exc).__name__}: {exc}")
                 log.warning("WARP tunnel could not start: %s", self.error)
             finally:
@@ -222,8 +286,8 @@ class WarpTunnel:
             log.info("Registered an anonymous WARP device")
         if not profile.exists():
             await self._tool(wgcf, "generate", "--config", str(account), "--profile", str(profile))
-        tunnel = self.state_dir / "warp-ipv6.conf"
-        tunnel.write_text(ipv6_only(profile.read_text(encoding="utf-8"), _endpoint_ipv4()), encoding="utf-8")
+        tunnel = self.state_dir / f"warp-{self.family}.conf"
+        tunnel.write_text(single_family(profile.read_text(encoding="utf-8"), self.family, _endpoint_ipv4()), encoding="utf-8")
         config = self.state_dir / "wireproxy.conf"
         config.write_text(f"WGConfig = {tunnel}\n\n[http]\nBindAddress = 127.0.0.1:{self.port}\n", encoding="utf-8")
         for path in (account, profile, tunnel, config):
@@ -244,10 +308,11 @@ class WarpTunnel:
             raise RuntimeError(f"wgcf {args[1]} failed: {tool_error((out or b'').decode('utf-8', 'replace'))}")
 
     async def _wait_until_working(self) -> None:
-        """Cloudflare's trace page, fetched through the proxy, must report WARP and an IPv6 exit."""
+        """Cloudflare's trace page, fetched through the proxy, must report WARP and an exit of the chosen family."""
         deadline = time.monotonic() + START_TIMEOUT_SECONDS
         last = "no answer"
         proxy = f"http://127.0.0.1:{self.port}"
+        want_v6 = self.family == "ipv6"
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
             while time.monotonic() < deadline:
                 if self._proc is not None and self._proc.returncode is not None:
@@ -255,10 +320,11 @@ class WarpTunnel:
                 try:
                     async with session.get(TRACE_URL, proxy=proxy) as resp:
                         trace = parse_trace(await resp.text())
-                    if trace.get("warp") in ("on", "plus") and ":" in trace.get("ip", ""):
+                    exit_ip = trace.get("ip", "")
+                    if trace.get("warp") in ("on", "plus") and exit_ip and (":" in exit_ip) == want_v6:
                         self.colo = trace.get("colo")
                         return
-                    last = f"warp={trace.get('warp')}, IPv6 exit={':' in trace.get('ip', '')}"
+                    last = f"warp={trace.get('warp')}, exit family {'IPv6' if ':' in exit_ip else 'IPv4'}"
                 except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                     last = type(exc).__name__
                 await asyncio.sleep(1)
@@ -295,6 +361,18 @@ async def stop_tunnel() -> None:
 async def youtube_proxy() -> str | None:
     """The proxy YouTube requests should use (None: go direct)."""
     return await TUNNEL.wait_settled() if TUNNEL is not None else None
+
+
+def current_exit() -> str | None:
+    """The exit family YouTube requests are using right now (None when going direct)."""
+    return TUNNEL.family if TUNNEL is not None and TUNNEL.proxy else None
+
+
+async def switch_exit(from_family: str | None, reason: str) -> bool:
+    """YouTube refused requests made through `from_family`: try the other exit. True if worth retrying."""
+    if TUNNEL is None or from_family is None:
+        return False
+    return await TUNNEL.switch_family(from_family, reason)
 
 
 def tunnel_status() -> dict[str, Any]:

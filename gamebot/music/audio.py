@@ -33,7 +33,7 @@ import aiohttp
 
 from gamebot.http import SourceError
 from gamebot.music.models import Stream, Track
-from gamebot.music.warp import youtube_proxy
+from gamebot.music.warp import FAMILIES, current_exit, switch_exit, youtube_proxy
 from gamebot.music.ytdl import BotCheckError, is_youtube, ytdl_extract
 
 log = logging.getLogger(__name__)
@@ -203,11 +203,35 @@ def _is_soundcloud_preview(info: dict[str, Any]) -> bool:
     return "/preview/" in (info.get("url") or "") or (0 < duration <= PREVIEW_SECONDS)
 
 
+class _ServerRefused(Exception):
+    """Every YouTube app got "confirm you're not a bot" through the current address."""
+
+    def __init__(self, error: BotCheckError) -> None:
+        super().__init__(str(error))
+        self.error = error
+
+
 async def youtube_audio(url: str) -> Stream:
-    """Audio for one YouTube video, through WARP when it runs, trying other YouTube apps when refused."""
+    """Audio for one YouTube video, through WARP when it runs, trying other YouTube apps when refused.
+
+    If YouTube refuses the tunnel's exit outright, the tunnel moves to its other
+    exit (IPv6 or IPv4) and the song is tried once more there.
+    """
     if YOUTUBE.blocked:
         raise BotCheckError(REFUSED)
-    proxy = await youtube_proxy()
+    for _ in FAMILIES:
+        exit_used = current_exit()
+        try:
+            return await _youtube_audio_via(url, await youtube_proxy())
+        except _ServerRefused as refused:
+            if await switch_exit(exit_used, "song request"):
+                continue
+            YOUTUBE.block(refused.error)
+            raise BotCheckError(REFUSED) from refused.error
+    raise BotCheckError(REFUSED)
+
+
+async def _youtube_audio_via(url: str, proxy: str | None) -> Stream:
     bot_error: BotCheckError | None = None
     refused_links = 0
     for clients in (None, *RETRY_CLIENTS):
@@ -231,19 +255,23 @@ async def youtube_audio(url: str) -> Stream:
         refused_links += 1
         log.info("YouTube refused the audio link given to %s", "+".join(clients) if clients else "the default apps")
     if bot_error is not None and not refused_links:
-        YOUTUBE.block(bot_error)
-        raise BotCheckError(REFUSED) from bot_error
+        raise _ServerRefused(bot_error)
     raise SourceError("YouTube refused to stream this song")
 
 
 async def _youtube_search(query_url: str, **kwargs: Any) -> dict[str, Any]:
     if YOUTUBE.blocked:
         raise BotCheckError(REFUSED)
-    try:
-        return await ytdl_extract(query_url, flat=True, **kwargs)
-    except BotCheckError as exc:
-        YOUTUBE.block(exc)
-        raise BotCheckError(REFUSED) from exc
+    for _ in FAMILIES:
+        exit_used = current_exit()
+        try:
+            return await ytdl_extract(query_url, flat=True, **kwargs)
+        except BotCheckError as exc:
+            if await switch_exit(exit_used, "search"):
+                continue
+            YOUTUBE.block(exc)
+            raise BotCheckError(REFUSED) from exc
+    raise BotCheckError(REFUSED)
 
 
 async def youtube_music_pick(track: Track) -> str | None:
@@ -335,6 +363,7 @@ async def check_playback() -> dict[str, Any]:
         return result
     result["youtube"] = "ok"
     result["through_warp"] = bool(stream.proxy)
+    result["warp_exit"] = current_exit()
     await wait_until_ready(stream)
     args = ["-nostdin", "-v", "error"]
     if stream.proxy:

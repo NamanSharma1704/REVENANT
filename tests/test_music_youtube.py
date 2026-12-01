@@ -213,3 +213,64 @@ def test_youtube_hosts():
     assert audio.is_youtube("https://www.youtube.com/watch?v=x") and audio.is_youtube("https://youtu.be/x")
     assert audio.is_youtube("https://music.youtube.com/watch?v=x")
     assert not audio.is_youtube("https://soundcloud.com/a") and not audio.is_youtube("https://notyoutube.com/x")
+
+
+# ------------------------------------------------------------------ switching WARP exits
+
+def _exits(monkeypatch, start="ipv6", refused=("ipv6",)):
+    """A fake tunnel: YouTube refuses the exits in `refused`; switching moves to the next exit once."""
+    state = {"exit": start, "switches": []}
+
+    async def fake_switch(from_family, reason):
+        state["switches"].append((from_family, reason))
+        if from_family == state["exit"] and len(state["switches"]) == 1:
+            state["exit"] = "ipv4" if from_family == "ipv6" else "ipv6"
+            return True
+        return False
+
+    monkeypatch.setattr(audio, "current_exit", lambda: state["exit"])
+    monkeypatch.setattr(audio, "switch_exit", fake_switch)
+    return state
+
+
+class ExitAwareYouTube(FakeYouTube):
+    def __init__(self, state, refused_exits, **kw):
+        super().__init__(**kw)
+        self.state, self.refused_exits = state, set(refused_exits)
+
+    async def __call__(self, url, **kw):
+        if "watch" in url and self.state["exit"] in self.refused_exits:
+            self.calls.append((url, self.state["exit"], kw.get("proxy")))
+            raise BotCheckError(BOT_WALL)
+        return await super().__call__(url, **kw)
+
+
+async def test_refused_exit_switches_to_the_other_and_plays(monkeypatch, links):
+    state = _exits(monkeypatch)
+    _use(monkeypatch, ExitAwareYouTube(state, {"ipv6"}))
+    stream = await audio.find_stream(Track(title="x", playable_url="https://www.youtube.com/watch?v=t"))
+    assert stream.via == "YouTube" and state["exit"] == "ipv4"
+    assert state["switches"] == [("ipv6", "song request")] and not audio.YOUTUBE.blocked
+
+
+async def test_both_exits_refused_stops_with_the_message(monkeypatch, links):
+    state = _exits(monkeypatch)
+    _use(monkeypatch, ExitAwareYouTube(state, {"ipv6", "ipv4"}))
+    with pytest.raises(BotCheckError, match="refusing this server"):
+        await audio.find_stream(Track(title="x", playable_url="https://www.youtube.com/watch?v=t"))
+    assert [f for f, _ in state["switches"]] == ["ipv6", "ipv4"] and audio.YOUTUBE.blocked
+
+
+async def test_refused_search_also_switches_exits(monkeypatch, links):
+    state = _exits(monkeypatch)
+    refused_search = {"ipv6"}
+
+    class SearchRefusing(FakeYouTube):
+        async def __call__(self, url, **kw):
+            if url.startswith("https://music.youtube.com/search") and state["exit"] in refused_search:
+                raise BotCheckError(BOT_WALL)
+            return await super().__call__(url, **kw)
+
+    _use(monkeypatch, SearchRefusing(music=[{"title": "Memories", "url": "https://music.youtube.com/watch?v=orig"}]))
+    stream = await audio.find_stream(_memories())
+    assert stream.via == "YouTube" and state["switches"] == [("ipv6", "search")]

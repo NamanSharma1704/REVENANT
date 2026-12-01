@@ -107,3 +107,73 @@ async def test_settings_files_are_written_for_a_private_proxy(monkeypatch, tmp_p
     ran.clear()
     await tunnel._prepare("wgcf")  # the device is reused while the files survive
     assert ran == []
+
+
+
+def test_ipv4_profile():
+    out = warp.single_family(PROFILE, "ipv4", "162.159.192.1:2408")
+    assert "Address = 172.16.0.2/32\n" in out and "2606:4700:110" not in out
+    assert "DNS = 1.1.1.1, 1.0.0.1\n" in out and "AllowedIPs = 0.0.0.0/0\n" in out
+
+
+def test_exit_choice_skips_recently_refused_exits(tmp_path):
+    tunnel = warp.WarpTunnel(tmp_path, family="ipv6")
+    assert tunnel.other_family(now=1000.0) == "ipv4"
+    tunnel.refused_at["ipv4"] = 1000.0
+    assert tunnel.other_family(now=1000.0 + 60) is None  # refused a minute ago
+    assert tunnel.other_family(now=1000.0 + warp.SKIP_REFUSED_EXIT_SECONDS + 1) == "ipv4"
+
+
+def test_first_exit_can_be_chosen(monkeypatch, tmp_path):
+    monkeypatch.setenv("WARP_EXIT", "ipv4")
+    assert warp.WarpTunnel(tmp_path).family == "ipv4"
+    monkeypatch.setenv("WARP_EXIT", "nonsense")
+    assert warp.WarpTunnel(tmp_path).family == "ipv6"
+
+
+async def test_switching_restarts_the_tunnel_on_the_other_exit(monkeypatch, tmp_path):
+    """The real run loop with fake tools: refuse IPv6, and the tunnel comes back up on IPv4."""
+    import asyncio
+
+    started = []
+
+    class FakeProc:
+        def __init__(self):
+            self.returncode = None
+            self._done = asyncio.Event()
+
+        def terminate(self):
+            self.returncode = 0
+            self._done.set()
+
+        def kill(self):
+            self.terminate()
+
+        async def wait(self):
+            await self._done.wait()
+            return self.returncode
+
+    async def fake_exec(*args, **kwargs):
+        return FakeProc()
+
+    tunnel = warp.WarpTunnel(tmp_path, family="ipv6")
+
+    async def fake_prepare(wgcf):
+        started.append(tunnel.family)
+        return tmp_path / "wireproxy.conf"
+
+    async def fake_working():
+        tunnel.colo = "SIN"
+
+    monkeypatch.setattr(warp.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(tunnel, "_prepare", fake_prepare)
+    monkeypatch.setattr(tunnel, "_wait_until_working", fake_working)
+    tunnel.state = "starting"
+    tunnel._task = asyncio.create_task(tunnel._run("wgcf", "wireproxy"))
+    assert await tunnel.wait_settled(2) is not None and started == ["ipv6"]
+
+    assert await tunnel.switch_family("ipv6", "test") is True
+    assert started == ["ipv6", "ipv4"] and tunnel.family == "ipv4" and tunnel.proxy
+    assert "IPv6" in tunnel.status()["youtube_refused"] and tunnel.status()["exit"] == "IPv4"
+    assert await tunnel.switch_family("ipv4", "test") is False  # IPv6 was refused minutes ago
+    await tunnel.stop()
