@@ -177,3 +177,65 @@ async def test_switching_restarts_the_tunnel_on_the_other_exit(monkeypatch, tmp_
     assert "IPv6" in tunnel.status()["youtube_refused"] and tunnel.status()["exit"] == "IPv4"
     assert await tunnel.switch_family("ipv4", "test") is False  # IPv6 was refused minutes ago
     await tunnel.stop()
+
+
+async def test_switch_survives_a_failed_first_start(monkeypatch, tmp_path):
+    """On Render the first start on a new exit can time out; the switch waits for the automatic retry."""
+    import asyncio
+
+    class FakeProc:
+        def __init__(self):
+            self.returncode = None
+            self._done = asyncio.Event()
+
+        def terminate(self):
+            self.returncode = 0
+            self._done.set()
+
+        def kill(self):
+            self.terminate()
+
+        async def wait(self):
+            await self._done.wait()
+            return self.returncode
+
+    async def fake_exec(*args, **kwargs):
+        return FakeProc()
+
+    tunnel = warp.WarpTunnel(tmp_path, family="ipv6")
+    attempts = []
+
+    async def fake_prepare(wgcf):
+        return tmp_path / "wireproxy.conf"
+
+    async def flaky_working():
+        attempts.append(tunnel.family)
+        if attempts.count("ipv4") == 1:
+            raise RuntimeError("the tunnel did not start working (TimeoutError)")
+
+    monkeypatch.setattr(warp, "RESTART_DELAYS", (0.01,))
+    monkeypatch.setattr(warp.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(tunnel, "_prepare", fake_prepare)
+    monkeypatch.setattr(tunnel, "_wait_until_working", flaky_working)
+    tunnel._task = asyncio.create_task(tunnel._run("wgcf", "wireproxy"))
+    assert await tunnel.wait_settled(2) is not None
+
+    assert await tunnel.switch_family("ipv6", "test") is True
+    assert attempts == ["ipv6", "ipv4", "ipv4"] and tunnel.status()["exit"] == "IPv4"
+    await tunnel.stop()
+
+
+async def test_requests_wait_for_a_restarting_tunnel(monkeypatch, tmp_path):
+    import asyncio
+
+    tunnel = warp.WarpTunnel(tmp_path)
+    tunnel._task = asyncio.create_task(asyncio.sleep(10))  # the run loop, still busy (re)starting
+
+    async def come_up():
+        await asyncio.sleep(0.05)
+        tunnel.proxy = "http://127.0.0.1:25345"
+        tunnel._running.set()
+
+    asyncio.create_task(come_up())
+    assert await tunnel.wait_settled(2) == "http://127.0.0.1:25345"
+    tunnel._task.cancel()

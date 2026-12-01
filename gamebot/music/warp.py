@@ -47,7 +47,9 @@ TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
 WARP_ENDPOINT = ("engage.cloudflareclient.com", 2408)
 START_TIMEOUT_SECONDS = 45  # the first start on a small cloud CPU can take a while
 RESTART_DELAYS = (5, 15, 60, 300)
-WAIT_FOR_START_SECONDS = 25
+# How long a YouTube request waits for the tunnel while it is (re)starting. On Render a first start
+# often times out and the automatic retry 5 seconds later works, so this covers one retry.
+WAIT_FOR_START_SECONDS = START_TIMEOUT_SECONDS * 2 + 15
 FAMILIES = ("ipv6", "ipv4")
 LABELS = {"ipv6": "IPv6", "ipv4": "IPv4"}
 # After YouTube refuses an exit, don't switch back to it for this long.
@@ -153,7 +155,7 @@ class WarpTunnel:
         self.restarts = 0
         self.switches = 0
         self.up_since: float | None = None
-        self._settled = asyncio.Event()
+        self._running = asyncio.Event()  # set while the proxy works
         self._switch_lock = asyncio.Lock()
         self._restart_requested = False
         self._task: asyncio.Task | None = None
@@ -167,12 +169,10 @@ class WarpTunnel:
     def start(self) -> None:
         if os.environ.get("YOUTUBE_WARP", "auto").strip().lower() in ("off", "false", "0", "no"):
             self.state = "off (YOUTUBE_WARP=off)"
-            self._settled.set()
             return
         tools = self.tools()
         if tools is None:
             self.state = "not installed"
-            self._settled.set()
             return
         self.state = "starting"
         self._task = asyncio.create_task(self._run(*tools), name="warp-tunnel")
@@ -186,10 +186,10 @@ class WarpTunnel:
         self.proxy = None
 
     async def wait_settled(self, timeout: float = WAIT_FOR_START_SECONDS) -> str | None:
-        """The proxy URL, waiting a little while the tunnel is still starting."""
-        if self.state == "starting":
+        """The proxy URL. While the tunnel is (re)starting, wait for it: going direct is refused anyway."""
+        if self._task is not None and not self._task.done() and self.proxy is None:
             with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self._settled.wait(), timeout)
+                await asyncio.wait_for(self._running.wait(), timeout)
         return self.proxy
 
     def other_family(self, now: float | None = None) -> str | None:
@@ -205,7 +205,7 @@ class WarpTunnel:
         """YouTube refused `from_family`: move the tunnel to the other exit. True if it now runs there."""
         async with self._switch_lock:
             if self.family != from_family:
-                return await self.wait_settled(START_TIMEOUT_SECONDS + 10) is not None  # someone already switched
+                return await self.wait_settled() is not None  # someone already switched
             self.refused_at[from_family] = time.monotonic()
             target = self.other_family()
             if target is None or self._task is None:
@@ -215,10 +215,10 @@ class WarpTunnel:
             self.switches += 1
             self._restart_requested = True
             self.state, self.proxy = "starting", None
-            self._settled.clear()
+            self._running.clear()
             if self._proc is not None and self._proc.returncode is None:
                 self._proc.terminate()
-        return await self.wait_settled(START_TIMEOUT_SECONDS + 10) is not None
+        return await self.wait_settled() is not None
 
     def status(self) -> dict[str, Any]:
         now = time.monotonic()
@@ -252,7 +252,7 @@ class WarpTunnel:
                 failures = 0
                 log.info("WARP tunnel up (%s exit, Cloudflare %s); YouTube traffic goes through it",
                          LABELS[self.family], self.colo)
-                self._settled.set()
+                self._running.set()
                 code = await self._proc.wait()
                 if self._restart_requested:
                     self._restart_requested = False
@@ -267,8 +267,8 @@ class WarpTunnel:
                 log.warning("WARP tunnel could not start: %s", self.error)
             finally:
                 self.proxy = None
+                self._running.clear()
                 await self._kill()
-            self._settled.set()  # let waiting requests go ahead directly
             delay = RESTART_DELAYS[min(failures, len(RESTART_DELAYS) - 1)]
             failures += 1
             self.restarts += 1
