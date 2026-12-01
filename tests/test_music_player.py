@@ -513,3 +513,60 @@ def test_cpu_stats_are_optional():
 
     stats = cpu_stats()  # None on Windows/macOS; numbers inside a Linux container
     assert stats is None or "throttled_periods" in stats
+
+
+async def test_a_song_cut_off_midway_continues_where_it_stopped(fake_audio, monkeypatch):
+    """YouTube sometimes refuses a stream partway (FFmpeg exits early): the song resumes with a fresh link."""
+    from gamebot.music import diag
+
+    started_at = []
+
+    def fake_ffmpeg(url, **kw):
+        before = kw.get("before_options", "")
+        started_at.append(float(before.split("-ss ")[1].split()[0]) if "-ss " in before else 0.0)
+        kw["stderr"].write(b"[https @ 0x1] HTTP error 403 Forbidden\nError opening input: Server returned 403 Forbidden\n")
+        return SimpleNamespace(url=url, cleanup=lambda: None)
+
+    monkeypatch.setattr(player_mod.discord, "FFmpegOpusAudio", fake_ffmpeg)
+    monkeypatch.setattr(player_mod, "FAILED_START_SECONDS", 0.01)
+    diag.PROBLEMS.clear()
+    voice = FakeVoice(play_seconds=0.2)  # every stream "dies" after 0.2 s of a 300 s song
+    manager, player = _player(voice)
+    player.queue.add(_tracks("long song", "next", duration=300))
+    player.ensure_running()
+    await _until(lambda: "stream:next" in voice.played)
+    long_song = [u for u in voice.played if u == "stream:long song"]
+    assert len(long_song) == 1 + player_mod.MAX_RESUMES  # the first try plus 3 resumes, then it moves on
+    assert started_at[0] == 0.0 and all(s > 0 for s in started_at[1:4])  # resumed partway, not from the start
+    assert started_at[1] < started_at[2] < started_at[3]
+    cuts = [p for p in diag.recent() if p["kind"] == "stream cut"]
+    assert cuts and "403 Forbidden" in cuts[0]["what"]
+    await manager.stop(1, None)
+
+
+def test_ffmpeg_can_start_partway():
+    from gamebot.music.audio import ffmpeg_options
+
+    assert "-ss 42.50" in ffmpeg_options(Stream(url="u"), start=42.5)["before_options"]
+    assert "-ss" not in ffmpeg_options(Stream(url="u"))["before_options"]
+
+
+def test_ffmpeg_error_tail_keeps_the_last_line():
+    from gamebot.music.diag import TailBuffer
+
+    tail = TailBuffer(size=60)
+    tail.write(b"x" * 100 + b"\n")
+    tail.write(b"[https] Server returned 403 Forbidden (access denied)\n")
+    assert tail.last_line() == "[https] Server returned 403 Forbidden (access denied)"
+    assert TailBuffer().last_line() == ""
+
+
+def test_problem_history_hides_video_ids_and_links():
+    from gamebot.music import diag
+
+    diag.PROBLEMS.clear()
+    for n in range(12):
+        diag.note("skipped", f"[youtube] abcdefghijk: Video {n} unavailable, see https://example.com/x")
+    history = diag.recent()
+    assert len(history) == 10 and history[-1]["what"].startswith("[youtube] Video 11")
+    assert "abcdefghijk" not in str(history) and "https://" not in str(history)

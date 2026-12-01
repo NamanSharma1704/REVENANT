@@ -32,6 +32,7 @@ from urllib.parse import quote_plus
 import aiohttp
 
 from gamebot.http import SourceError
+from gamebot.music.diag import note
 from gamebot.music.models import Stream, Track
 from gamebot.music.warp import FAMILIES, current_exit, switch_exit, youtube_proxy
 from gamebot.music.ytdl import BotCheckError, is_youtube, ytdl_extract
@@ -222,6 +223,12 @@ def _is_soundcloud_preview(info: dict[str, Any]) -> bool:
     return "/preview/" in (info.get("url") or "") or (0 < duration <= PREVIEW_SECONDS)
 
 
+def _is_refusal(exc: Exception) -> bool:
+    """YouTube answering 403 (Forbidden) or 429 (Too Many Requests) to a lookup."""
+    text = str(exc)
+    return "403" in text or "Forbidden" in text or "429" in text
+
+
 class _ServerRefused(Exception):
     """Every YouTube app got "confirm you're not a bot" through the current address."""
 
@@ -260,10 +267,12 @@ async def _youtube_audio_via(url: str, proxy: str | None) -> Stream:
         except BotCheckError as exc:
             bot_error = bot_error or exc
             continue
-        except SourceError:
-            if clients is None:
+        except SourceError as exc:
+            if clients is None and not _is_refusal(exc):
                 raise  # removed, private, region-locked...: other apps won't change that
-            continue  # e.g. "made for kids" videos, which visionos can't play
+            if _is_refusal(exc):
+                note("lookup retried", f"{app}: {exc}")
+            continue  # e.g. "made for kids" videos (visionos can't play them), or a 403
         stream = stream_from_info(info, "YouTube")
         stream.proxy = proxy
         await wait_until_ready(stream)
@@ -283,15 +292,21 @@ async def _youtube_audio_via(url: str, proxy: str | None) -> Stream:
 async def _youtube_search(query_url: str, **kwargs: Any) -> dict[str, Any]:
     if YOUTUBE.blocked:
         raise BotCheckError(REFUSED)
-    for _ in FAMILIES:
+    for attempt in range(len(FAMILIES) + 1):
         exit_used = current_exit()
         try:
             return await ytdl_extract(query_url, flat=True, **kwargs)
-        except BotCheckError as exc:
+        except BotCheckError as exc:  # before SourceError: a BotCheckError is also a SourceError
             if await switch_exit(exit_used, "search"):
                 continue
             YOUTUBE.block(exc)
             raise BotCheckError(REFUSED) from exc
+        except SourceError as exc:
+            if attempt == 0 and (_is_refusal(exc) or "timed out" in str(exc).lower()):
+                note("lookup retried", f"search: {exc}")
+                await asyncio.sleep(2)  # a refused or stalled search usually works on a second try
+                continue
+            raise
     raise BotCheckError(REFUSED)
 
 
@@ -354,9 +369,14 @@ async def find_stream(track: Track) -> Stream:
     return await youtube_audio(url)
 
 
-def ffmpeg_options(stream: Stream) -> dict[str, Any]:
-    """Arguments for discord.FFmpegOpusAudio. Opus is copied, not re-encoded, to save CPU."""
+def ffmpeg_options(stream: Stream, *, start: float = 0.0) -> dict[str, Any]:
+    """Arguments for discord.FFmpegOpusAudio. Opus is copied, not re-encoded, to save CPU.
+
+    `start` seconds: begin partway into the song (to continue one whose audio was cut off).
+    """
     before = "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+    if start > 0:
+        before += f" -ss {start:.2f}"  # an input option: FFmpeg jumps there in the download
     before += f" -readrate {READ_RATE} -readrate_initial_burst {READ_HEAD_START_SECONDS}"
     if stream.proxy:
         before += " -http_proxy " + shlex.quote(stream.proxy)  # the link only works from the tunnel's address

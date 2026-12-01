@@ -313,3 +313,36 @@ async def test_unavailable_youtube_music_version_falls_back_to_a_normal_search(m
     stream = await audio.find_stream(_memories())
     assert stream.via == "YouTube"
     assert [url for url, _, _ in fake.calls if "watch" in url][-1] == "https://www.youtube.com/watch?v=video"
+
+
+async def test_a_403_during_lookup_tries_the_next_app(monkeypatch, links):
+    class ForbiddenDefault(FakeYouTube):
+        async def __call__(self, url, **kw):
+            clients = kw.get("clients")
+            if "watch" in url and clients in (("visionos",), None):
+                self.calls.append((url, "+".join(clients) if clients else "default", kw.get("proxy")))
+                raise SourceError("[youtube] x: Unable to download API page: HTTP Error 403: Forbidden")
+            return await super().__call__(url, **kw)
+
+    fake = _use(monkeypatch, ForbiddenDefault())
+    stream = await audio.find_stream(Track(title="x", playable_url="https://www.youtube.com/watch?v=t"))
+    assert stream.url.endswith("/ios_producer")
+    assert [app for _, app, _ in fake.calls] == ["visionos", "default", "ios_producer"]
+
+
+async def test_a_stalled_search_is_tried_once_more(monkeypatch, links):
+    calls = []
+
+    async def flaky(url, **kw):
+        calls.append(url)
+        if url.startswith("https://music.youtube.com/search") and len(calls) == 1:
+            raise SourceError("Unable to download API page: Read timed out. (read timeout=15.0)")
+        return await FakeYouTube(music=[{"title": "Memories", "url": "https://music.youtube.com/watch?v=orig"}])(url, **kw)
+
+    async def no_wait(seconds):
+        return None
+
+    monkeypatch.setattr(audio, "ytdl_extract", flaky)
+    monkeypatch.setattr(audio.asyncio, "sleep", no_wait)
+    stream = await audio.find_stream(_memories())
+    assert stream.via == "YouTube" and sum(u.startswith("https://music.youtube.com/search") for u in calls) == 2

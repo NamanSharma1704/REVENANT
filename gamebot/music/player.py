@@ -25,6 +25,7 @@ from gamebot.music.warp import start_tunnel, stop_tunnel, tunnel_status
 from gamebot.music.worker import ExtractWorker, get_worker, set_worker, supported as worker_supported
 from gamebot.music.ytdl import BACKGROUND, BotCheckError, deno_path
 from gamebot.music.card import CARD_FILENAME, make_banner, shaping_available
+from gamebot.music.diag import TailBuffer, note, recent
 from gamebot.music.views import banner_text, finished_card, player_card, queue_pages
 from gamebot.music.voice import TrackedVoiceClient, VoiceLog, cpu_stats, voice_diagnostics, without_ids
 
@@ -38,6 +39,9 @@ PREFETCH_AFTER_SECONDS = 15  # start finding the next song this far into the cur
 STREAM_MAX_AGE_SECONDS = 20 * 60  # refetch a prepared link older than this
 FAILED_START_SECONDS = 3  # a song that "ends" this quickly failed to open
 MAX_FAILURES_IN_A_ROW = 5
+# Audio that stops this long before the song's end was cut off (not finished): continue it.
+RESUME_MARGIN_SECONDS = 10
+MAX_RESUMES = 3  # per song, so a stream that keeps dying can't loop forever
 ALONE_SECONDS = 120
 NOTICE_SECONDS = 30
 NO_MENTIONS = discord.AllowedMentions.none()
@@ -246,7 +250,8 @@ class GuildPlayer:
         if not self.closed:
             asyncio.create_task(self.manager.stop(self.guild.id, reason))
 
-    async def _play(self, track: Track, *, retry: bool = True) -> None:
+    async def _play(self, track: Track, *, retry: bool = True, start_at: float = 0.0, resumes: int = 0) -> None:
+        """Play a song. `start_at` continues a song whose audio cut out partway (with a fresh link)."""
         self._done.clear()
         await self._ensure_artwork(track)
         self.loading = True
@@ -271,22 +276,27 @@ class GuildPlayer:
         track.played_via = stream.via
         track.duration = track.duration or stream.duration
         track.artwork = track.artwork or stream.artwork
+        ffmpeg_errors = TailBuffer()  # FFmpeg's own error text, e.g. "Server returned 403 Forbidden"
         try:
-            source = discord.FFmpegOpusAudio(stream.url, executable=ffmpeg_path(), **ffmpeg_options(stream))
+            source = discord.FFmpegOpusAudio(
+                stream.url, executable=ffmpeg_path(), stderr=ffmpeg_errors, **ffmpeg_options(stream, start=start_at)
+            )
         except (discord.ClientException, SourceError, OSError) as exc:
             await self._failed(track, exc)
             return
 
         loop = asyncio.get_running_loop()
+        playback_error: list[str] = []
 
         def after(error: Exception | None) -> None:
             if error:
+                playback_error.append(str(error))
                 log.warning("Playback error in guild %s: %s", self.guild.id, error)
             loop.call_soon_threadsafe(self._done.set)
 
         if self.voice.is_playing() or self.voice.is_paused():
             self.voice.stop()
-        self._started, self._paused_total, self._paused_at = time.monotonic(), 0.0, None
+        self._started, self._paused_total, self._paused_at = time.monotonic() - start_at, 0.0, None
         try:
             self.voice.play(source, after=after)
         except discord.ClientException as exc:  # disconnected in the meantime
@@ -300,16 +310,29 @@ class GuildPlayer:
         finally:
             self._ticker.cancel()
             self._ticker = None
-            played = self.elapsed
+            position = self.elapsed  # seconds into the song
             self._started = 0.0
 
-        if played < FAILED_START_SECONDS and not self._skip and not self.closed and (track.duration or 60) > 10:
-            if retry:
-                log.info("Audio for %r stopped at once; retrying with a fresh link", track.label)
-                await self._play(track, retry=False)
-            else:
-                await self._failed(track, SourceError("the audio stream could not be opened"))
+        if self._skip or self.closed:
+            self._failures = 0
             return
+        reason = ffmpeg_errors.last_line() or (playback_error[0][:200] if playback_error else "")
+        total = stream.duration or track.duration
+        if position - start_at < FAILED_START_SECONDS and (total or 60) > 10:
+            if retry:
+                log.info("Audio for %r stopped at once (%s); retrying with a fresh link", track.label, reason or "no error text")
+                await self._play(track, retry=False, start_at=start_at, resumes=resumes)
+            else:
+                await self._failed(track, SourceError(f"the audio stream could not be opened ({reason or 'no error text'})"))
+            return
+        if total and position < total - RESUME_MARGIN_SECONDS:
+            # The audio stopped well before the song's end: YouTube cut the stream (often a 403 when
+            # FFmpeg reconnects through the shared WARP address). Continue from here with a fresh link.
+            note("stream cut", f"{reason or 'the stream ended early'} at {int(position)}s of {int(total)}s")
+            if resumes < MAX_RESUMES:
+                log.info("Audio for %r cut out at %ds (%s); resuming with a fresh link", track.label, position, reason)
+                await self._play(track, retry=False, start_at=position, resumes=resumes + 1)
+                return
         self._failures = 0
 
     async def _failed(self, track: Track, exc: BaseException | None) -> None:
@@ -321,11 +344,13 @@ class GuildPlayer:
                 "Try `/play` again in a few minutes."
             )
             self.manager.last_problem = f"{time.strftime('%Y-%m-%d %H:%M:%S')} UTC: {exc}"[:300]
+            note("youtube refused", str(exc))
             log.warning("YouTube refused the server in guild %s: %s", self.guild.id, exc)
             return
         self._failures += 1
         self._skip = True  # never loop a song that cannot play
         self.manager.last_problem = f"{time.strftime('%Y-%m-%d %H:%M:%S')} UTC: {exc}"[:300]
+        note("skipped", str(exc))
         log.info("Skipping %r in guild %s: %s", track.label, self.guild.id, exc)
         await self._notice(f"⚠️ Skipped **{discord.utils.escape_markdown(track.label)}**: {exc}")
 
@@ -520,6 +545,7 @@ class MusicManager:
             "youtube": {**YOUTUBE.health(), "last_refusal": without_ids(YOUTUBE.last_error)},
             "sessions": [player.diagnostics() for player in self.players.values()],
             "voice_log": list(self.voice_log.lines),
+            "recent_problems": recent(),
             "cpu": cpu_stats(),
             "helper": get_worker().health() if get_worker() else {"running": False},
             "card": {"hindi_text_shaping": shaping_available()},
