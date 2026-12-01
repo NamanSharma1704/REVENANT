@@ -23,7 +23,7 @@ from gamebot.music.sources import MusicResolver, spotify_track_artwork
 from gamebot.music.warp import start_tunnel, stop_tunnel, tunnel_status
 from gamebot.music.ytdl import BotCheckError, deno_path
 from gamebot.music.views import MusicControls, finished_embed, now_playing_embed, queue_pages
-from gamebot.music.voice import TrackedVoiceClient, VoiceLog, voice_diagnostics, without_ids
+from gamebot.music.voice import TrackedVoiceClient, VoiceLog, cpu_stats, voice_diagnostics, without_ids
 
 if TYPE_CHECKING:
     from discord.ext import commands
@@ -466,6 +466,7 @@ class MusicManager:
             "youtube": {**YOUTUBE.health(), "last_refusal": without_ids(YOUTUBE.last_error)},
             "sessions": [player.diagnostics() for player in self.players.values()],
             "voice_log": list(self.voice_log.lines),
+            "cpu": cpu_stats(),
         }
 
     def get(self, guild_id: int | None) -> GuildPlayer | None:

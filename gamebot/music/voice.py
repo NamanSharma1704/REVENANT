@@ -14,6 +14,7 @@ import logging
 import math
 import re
 import time
+from pathlib import Path
 from typing import Any
 
 import discord
@@ -22,8 +23,55 @@ VOICE_LOGGERS = ("discord.voice_state", "discord.voice_client", "discord.player"
 LOG_SIZE = 30
 
 
+class SendTiming:
+    """Gaps between audio packets for the current song.
+
+    Discord expects one 20 ms packet every 20 ms. When the server stalls (a tiny
+    cloud CPU being throttled, for example) packets go out late and listeners
+    hear stutters or muffled patches, so long gaps are counted and the latest
+    ones kept with the point in the song where they happened.
+    """
+
+    BIG_GAP_MS = 60
+    HUGE_GAP_MS = 200
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.started = time.perf_counter()
+        self.last: float | None = None
+        self.frames = 0
+        self.big_gaps = 0
+        self.huge_gaps = 0
+        self.max_gap_ms = 0.0
+        self.recent: collections.deque[tuple[float, int]] = collections.deque(maxlen=12)
+
+    def tick(self) -> None:
+        now = time.perf_counter()
+        if self.last is not None:
+            gap = (now - self.last) * 1000
+            self.max_gap_ms = max(self.max_gap_ms, gap)
+            if gap > self.BIG_GAP_MS:
+                self.big_gaps += 1
+                self.recent.append((round(now - self.started, 1), round(gap)))
+            if gap > self.HUGE_GAP_MS:
+                self.huge_gaps += 1
+        self.last = now
+        self.frames += 1
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "frames": self.frames,
+            f"gaps_over_{self.BIG_GAP_MS}ms": self.big_gaps,
+            f"gaps_over_{self.HUGE_GAP_MS}ms": self.huge_gaps,
+            "max_gap_ms": round(self.max_gap_ms),
+            "recent_gaps_at_second": [list(g) for g in self.recent],
+        }
+
+
 class TrackedVoiceClient(discord.VoiceClient):
-    """discord.VoiceClient that counts what it sends."""
+    """discord.VoiceClient that counts what it sends and how evenly it sends it."""
 
     def __init__(self, client: discord.Client, channel: discord.abc.Connectable) -> None:
         super().__init__(client, channel)
@@ -31,6 +79,23 @@ class TrackedVoiceClient(discord.VoiceClient):
         self.packets_failed = 0
         self.frames_without_e2ee = 0
         self.last_send_error: str | None = None
+        self.timing = SendTiming()
+
+    def play(self, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
+        self.timing.reset()
+        return super().play(*args, **kwargs)
+
+    def pause(self) -> None:
+        super().pause()
+        self.timing.last = None  # a pause is not a stall
+
+    def resume(self) -> None:
+        self.timing.last = None
+        super().resume()
+
+    def send_audio_packet(self, data: bytes, *, encode: bool = True) -> None:  # type: ignore[override]
+        self.timing.tick()
+        super().send_audio_packet(data, encode=encode)
 
     def create_connection_state(self):  # type: ignore[override]
         state = super().create_connection_state()
@@ -89,6 +154,9 @@ def voice_diagnostics(voice: Any, guild: discord.Guild) -> dict[str, Any]:
         "can_speak": getattr(perms, "speak", None),
         "can_use_voice_activity": getattr(perms, "use_voice_activation", None),
     }
+    timing = getattr(voice, "timing", None)
+    if isinstance(timing, SendTiming):
+        info["send_timing"] = timing.summary()
     if dave is not None and getattr(dave, "ready", False):
         try:
             stats = dave.get_encryption_stats()
@@ -98,6 +166,38 @@ def voice_diagnostics(voice: Any, guild: discord.Guild) -> dict[str, Any]:
         except Exception:  # stats are optional
             pass
     return info
+
+
+def cpu_stats() -> dict[str, Any] | None:
+    """The container's CPU limit and how often it was paused for using it up (Linux cgroups; None elsewhere)."""
+    try:
+        v2 = Path("/sys/fs/cgroup/cpu.stat")
+        if v2.exists():
+            stat = dict(line.split()[:2] for line in v2.read_text().splitlines() if len(line.split()) >= 2)
+            quota, period = (Path("/sys/fs/cgroup/cpu.max").read_text().split() + ["100000"])[:2]
+            limit = None if quota == "max" else round(int(quota) / int(period), 3)
+            return {
+                "cpu_limit": limit,
+                "periods": int(stat.get("nr_periods", 0)),
+                "throttled_periods": int(stat.get("nr_throttled", 0)),
+                "throttled_ms": int(stat.get("throttled_usec", 0)) // 1000,
+                "used_ms": int(stat.get("usage_usec", 0)) // 1000,
+            }
+        for base in (Path("/sys/fs/cgroup/cpu"), Path("/sys/fs/cgroup/cpu,cpuacct")):
+            if (base / "cpu.stat").exists():
+                stat = dict(line.split()[:2] for line in (base / "cpu.stat").read_text().splitlines())
+                quota = int((base / "cpu.cfs_quota_us").read_text())
+                period = int((base / "cpu.cfs_period_us").read_text())
+                return {
+                    "cpu_limit": None if quota < 0 else round(quota / period, 3),
+                    "periods": int(stat.get("nr_periods", 0)),
+                    "throttled_periods": int(stat.get("nr_throttled", 0)),
+                    "throttled_ms": int(stat.get("throttled_time", 0)) // 1_000_000,
+                    "used_ms": None,
+                }
+    except (OSError, ValueError):
+        return None
+    return None
 
 
 def without_ids(text: str | None) -> str | None:

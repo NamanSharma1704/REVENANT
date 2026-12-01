@@ -427,3 +427,25 @@ def test_voice_encryption_library_matches_discord_py():
 
     assert version("discord.py") == "2.7.1"
     assert version("davey").startswith("0.1."), "davey 0.2+ breaks voice with discord.py 2.7.1 (see requirements.txt)"
+
+
+def test_send_timing_counts_stalls_but_not_pauses(monkeypatch):
+    from gamebot.music import voice as voice_mod
+
+    clock = iter([0.0, 0.0, 0.02, 0.04, 0.30, 0.32, 5.0])  # reset, then packets; a 260 ms stall at 0.3 s
+    monkeypatch.setattr(voice_mod.time, "perf_counter", lambda: next(clock))
+    timing = voice_mod.SendTiming()
+    for _ in range(5):
+        timing.tick()
+    timing.last = None  # paused here
+    timing.tick()
+    summary = timing.summary()
+    assert summary["frames"] == 6 and summary["gaps_over_60ms"] == 1 and summary["gaps_over_200ms"] == 1
+    assert summary["max_gap_ms"] == 260 and summary["recent_gaps_at_second"] == [[0.3, 260]]
+
+
+def test_cpu_stats_are_optional():
+    from gamebot.music.voice import cpu_stats
+
+    stats = cpu_stats()  # None on Windows/macOS; numbers inside a Linux container
+    assert stats is None or "throttled_periods" in stats
