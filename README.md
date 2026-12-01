@@ -252,6 +252,10 @@ YouTube links only start working about 5 seconds after they are issued, so the f
 
 About 90 seconds after starting, the bot checks that it can find a song on YouTube and that FFmpeg can read it. The result is under `music.self_test` in `/healthz`, along with the last playback problem, so you can check a deployment without its logs.
 
+### Smooth audio on a small CPU
+
+Render's free plan gives the bot 0.15 of a CPU core. Playing a song needs about 2% of a core, but preparing the next one takes about 2 seconds of CPU, and when the bot did that itself the host froze it many times a second, so every song stuttered from about 15 to 32 seconds in. The next song is therefore prepared in a separate helper process (`gamebot/music/extract_worker.py`), and while music plays the bot lets that helper run only in short slices (6 ms of every 100 ms) by pausing and resuming it, which keeps the total under the limit. The helper runs at full speed when nothing is playing. `music.helper` in `/healthz` shows how long it was rationed, `music.cpu` how often the host paused the bot, and each session's `send_timing` the gaps between audio packets.
+
 ### YouTube on cloud hosts (Cloudflare WARP)
 
 YouTube answers data-center addresses such as Render's with "Sign in to confirm you're not a bot". No Google account is used to get around this. Instead the Docker image includes two open-source tools, [wgcf](https://github.com/ViRb3/wgcf) and [wireproxy](https://github.com/windtf/wireproxy) (pinned versions, checked against their published SHA-256), and at start the bot:

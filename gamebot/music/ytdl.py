@@ -12,6 +12,7 @@ every other site is reached directly.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import os
 import shutil
@@ -25,8 +26,13 @@ import yt_dlp
 
 from gamebot.http import SourceError
 from gamebot.music.warp import youtube_proxy
+from gamebot.music.worker import WorkerError, get_worker
 
 log = logging.getLogger(__name__)
+
+# Set inside a task (e.g. preparing the next song) whose yt-dlp calls should use the rationed helper
+# process from worker.py instead of running in the bot. Each asyncio task has its own value.
+BACKGROUND: contextvars.ContextVar[bool] = contextvars.ContextVar("ytdl_background", default=False)
 
 # Opus can be passed through to Discord without re-encoding, which matters on tiny CPUs.
 AUDIO_FORMAT = "bestaudio[acodec=opus]/bestaudio/best"
@@ -125,9 +131,18 @@ async def ytdl_extract(
     if proxy == AUTO:
         proxy = await youtube_proxy() if is_youtube_request(url) else None
     opts = _options(flat=flat, limit=limit, audio=audio, clients=clients, proxy=proxy)
+    helper = get_worker() if BACKGROUND.get() else None
     try:
+        if helper is not None:
+            # Background work (the next song) runs in the rationed helper so playing audio isn't starved.
+            return await helper.extract(url, opts)
         async with _slots:
             return await asyncio.to_thread(_extract, url, opts)
+    except WorkerError as exc:
+        text = str(exc)
+        if is_bot_check(text):
+            raise BotCheckError(_clean(text)) from exc
+        raise SourceError(_clean(text)) from exc
     except yt_dlp.utils.DownloadError as exc:
         text = str(exc)
         if is_bot_check(text):

@@ -21,7 +21,8 @@ from gamebot.music.models import Stream, Track
 from gamebot.music.queue import MusicQueue
 from gamebot.music.sources import MusicResolver, spotify_track_artwork
 from gamebot.music.warp import start_tunnel, stop_tunnel, tunnel_status
-from gamebot.music.ytdl import BotCheckError, deno_path
+from gamebot.music.worker import ExtractWorker, get_worker, set_worker, supported as worker_supported
+from gamebot.music.ytdl import BACKGROUND, BotCheckError, deno_path
 from gamebot.music.views import MusicControls, finished_embed, now_playing_embed, queue_pages
 from gamebot.music.voice import TrackedVoiceClient, VoiceLog, cpu_stats, voice_diagnostics, without_ids
 
@@ -342,13 +343,19 @@ class GuildPlayer:
         await self._ensure_artwork(track)
         return await find_stream(track), time.monotonic()
 
+    async def _background_fetch(self, track: Track) -> tuple[Stream, float]:
+        # This task's yt-dlp calls go to the rationed helper process, so the song that is
+        # playing keeps its CPU (on Render's 0.15 core, doing this in the bot made it stutter).
+        BACKGROUND.set(True)
+        return await self._fetch(track)
+
     def _start_prefetch(self) -> None:
         upcoming = self.queue.peek()
         keep = upcoming.uid if upcoming else None
         for uid in [u for u in self._prefetch if u != keep]:
             self._prefetch.pop(uid).cancel()
         if upcoming is not None and upcoming.uid not in self._prefetch:
-            task = asyncio.create_task(self._fetch(upcoming))
+            task = asyncio.create_task(self._background_fetch(upcoming))
             task.add_done_callback(_ignore_result)
             self._prefetch[upcoming.uid] = task
 
@@ -437,6 +444,24 @@ class MusicManager:
         self.last_problem: str | None = None
         self._self_test_task: asyncio.Task | None = None
 
+    def start_worker(self) -> None:
+        """Start the helper process for background yt-dlp work (Linux/macOS; on Windows it stays in the bot)."""
+        if not worker_supported() or get_worker() is not None:
+            return
+        worker = ExtractWorker(self._audio_playing)
+        set_worker(worker)
+
+        async def warm_up() -> None:
+            try:
+                await worker.ping()  # loads yt-dlp now, before any music needs the CPU
+            except Exception:
+                log.warning("The yt-dlp helper process did not start", exc_info=True)
+
+        asyncio.create_task(warm_up(), name="extract-worker-warm-up")
+
+    def _audio_playing(self) -> bool:
+        return any(p.voice is not None and p.voice.is_playing() for p in list(self.players.values()))
+
     def start_warp(self, state_dir) -> None:
         """Start the WARP tunnel for YouTube in the background (skipped when the tools are missing)."""
         start_tunnel(state_dir)
@@ -467,6 +492,7 @@ class MusicManager:
             "sessions": [player.diagnostics() for player in self.players.values()],
             "voice_log": list(self.voice_log.lines),
             "cpu": cpu_stats(),
+            "helper": get_worker().health() if get_worker() else {"running": False},
         }
 
     def get(self, guild_id: int | None) -> GuildPlayer | None:
@@ -492,6 +518,10 @@ class MusicManager:
         for guild_id in list(self.players):
             await self.stop(guild_id, message)
         await stop_tunnel()
+        worker = get_worker()
+        if worker is not None:
+            await worker.stop()
+            set_worker(None)
 
     async def handle_button(self, interaction: discord.Interaction, key: str) -> None:
         """Clicks on the Now Playing card. Only listeners in the bot's voice channel may change playback."""
