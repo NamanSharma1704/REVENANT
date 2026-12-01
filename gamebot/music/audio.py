@@ -317,10 +317,16 @@ async def find_stream(track: Track) -> Stream:
     # Spotify, Apple Music, Deezer and Tidal songs: the original recording on YouTube.
     url = await youtube_music_pick(track)
     if url:
-        stream = await youtube_audio(url)
-        if _length_fits(track, stream.duration):
-            return stream
-        log.info("YouTube Music's match for %r has a different length; searching YouTube", track.label)
+        try:
+            stream = await youtube_audio(url)
+        except BotCheckError:
+            raise
+        except SourceError as exc:  # e.g. this song version is unavailable from here: try the normal uploads
+            log.info("YouTube Music's match for %r can't be played (%s); searching YouTube", track.label, exc)
+        else:
+            if _length_fits(track, stream.duration):
+                return stream
+            log.info("YouTube Music's match for %r has a different length; searching YouTube", track.label)
     url = await youtube_search_pick(track)
     if url is None:
         raise SourceError("couldn't find this song on YouTube")

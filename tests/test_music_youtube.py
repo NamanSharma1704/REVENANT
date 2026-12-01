@@ -274,3 +274,20 @@ async def test_refused_search_also_switches_exits(monkeypatch, links):
     _use(monkeypatch, SearchRefusing(music=[{"title": "Memories", "url": "https://music.youtube.com/watch?v=orig"}]))
     stream = await audio.find_stream(_memories())
     assert stream.via == "YouTube" and state["switches"] == [("ipv6", "search")]
+
+
+async def test_unavailable_youtube_music_version_falls_back_to_a_normal_search(monkeypatch, links):
+    class MusicVersionUnavailable(FakeYouTube):
+        async def __call__(self, url, **kw):
+            if url == "https://music.youtube.com/watch?v=orig":
+                self.calls.append((url, "default", kw.get("proxy")))
+                raise SourceError("[youtube] orig: Video unavailable. This video is not available")
+            return await super().__call__(url, **kw)
+
+    fake = _use(monkeypatch, MusicVersionUnavailable(
+        music=[{"title": "Memories", "url": "https://music.youtube.com/watch?v=orig"}],
+        search=[{"url": "https://www.youtube.com/watch?v=video", "title": "Maroon 5 - Memories (Official Video)", "duration": 190}],
+    ))
+    stream = await audio.find_stream(_memories())
+    assert stream.via == "YouTube"
+    assert [url for url, _, _ in fake.calls if "watch" in url][-1] == "https://www.youtube.com/watch?v=video"
