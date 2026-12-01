@@ -37,6 +37,26 @@ def test_profile_without_ipv6_is_rejected():
 def test_errors_never_show_keys():
     text = warp.hide_secrets("wgcf register failed: key ZZZZzzzzYYYYyyyyXXXXxxxxWWWWwwwwVVVVvvvvUUU= rejected")
     assert "ZZZZ" not in text and "<hidden>" in text and "rejected" in text
+    assert "1234abcd" not in warp.hide_secrets("token 1234abcd-12ab-34cd-56ef-1234567890ab expired")
+    path = "open /app/data/warp/data/warp/wgcf-account.toml: no such file or directory"
+    assert warp.hide_secrets(path) == path  # paths stay readable
+
+
+def test_the_real_wgcf_error_line_is_reported():
+    output = (
+        "2026/12/01 10:00:00 Using config file: /data/warp/wgcf-account.toml\n"
+        "2026/12/01 10:00:01 open /data/warp/data/warp/wgcf-account.toml: no such file or directory\n"
+        "(1) attached stack trace\n"
+        "  -- stack trace:\n"
+        "  | github.com/ViRb3/wgcf/v2/cmd/register.registerAccount\n"
+        "Error types: (1) *withstack.withStack (2) *fs.PathError (3) syscall.Errno\n"
+    )
+    assert warp.tool_error(output) == "open /data/warp/data/warp/wgcf-account.toml: no such file or directory"
+
+
+def test_relative_folders_become_absolute(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert warp.WarpTunnel(Path("data/warp")).state_dir == tmp_path / "data" / "warp"
 
 
 def test_trace_parsing():

@@ -42,12 +42,19 @@ START_TIMEOUT_SECONDS = 30
 RESTART_DELAYS = (5, 15, 60, 300)
 WAIT_FOR_START_SECONDS = 25
 
-_SECRETISH = re.compile(r"[A-Za-z0-9+/=_-]{28,}")
+_LONG_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{28,}")
+_UUID = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+
+
+def _looks_like_key(text: str) -> bool:
+    # Keys are base64 (mixed case, "+", "="); file paths in error messages are lowercase and stay readable.
+    return ("+" in text or "=" in text) or (any(c.isupper() for c in text) and any(c.islower() for c in text))
 
 
 def hide_secrets(text: str) -> str:
-    """Error text without anything that looks like a key or token."""
-    return _SECRETISH.sub("<hidden>", text)[:300]
+    """Error text without anything that looks like a key, token or device id."""
+    text = _UUID.sub("<hidden>", text)
+    return _LONG_TOKEN.sub(lambda m: "<hidden>" if _looks_like_key(m.group()) else m.group(), text)[:300]
 
 
 def ipv6_only(profile: str, endpoint: str | None = None) -> str:
@@ -78,6 +85,22 @@ def ipv6_only(profile: str, endpoint: str | None = None) -> str:
     return "\n".join(lines) + "\n"
 
 
+_GO_LOG_TIME = re.compile(r"^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d\s+")
+
+
+def tool_error(output: str) -> str:
+    """The human-readable error from wgcf's output, which ends with a Go stack trace and "Error types" lines."""
+    lines = [_GO_LOG_TIME.sub("", line).strip() for line in output.splitlines()]
+    lines = [line for line in lines if line]
+    for line in lines:
+        lowered = line.lower()
+        if lowered.startswith("error types") or line.startswith(("(", "|", "-", "github.com/", "runtime.")):
+            continue
+        if "error" in lowered or "failed" in lowered or "denied" in lowered or "no such file" in lowered:
+            return hide_secrets(line)
+    return hide_secrets(lines[-1]) if lines else "no output"
+
+
 def parse_trace(text: str) -> dict[str, str]:
     return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
 
@@ -96,7 +119,9 @@ class WarpTunnel:
     """Starts and watches the WARP proxy. `proxy` is set only while it works."""
 
     def __init__(self, state_dir: Path, port: int = PROXY_PORT) -> None:
-        self.state_dir = state_dir
+        # Absolute, because wgcf runs inside this folder: a relative --config path (DATABASE_PATH is
+        # often "data/...") would otherwise point at a folder inside itself that doesn't exist.
+        self.state_dir = Path(state_dir).absolute()
         self.port = port
         self.proxy: str | None = None
         self.state = "not started"
@@ -216,8 +241,7 @@ class WarpTunnel:
             proc.kill()
             raise RuntimeError(f"wgcf {args[1]} timed out") from None
         if proc.returncode != 0:
-            last = (out or b"").decode("utf-8", "replace").strip().splitlines()[-1:] or ["no output"]
-            raise RuntimeError(f"wgcf {args[1]} failed: {last[0]}")
+            raise RuntimeError(f"wgcf {args[1]} failed: {tool_error((out or b'').decode('utf-8', 'replace'))}")
 
     async def _wait_until_working(self) -> None:
         """Cloudflare's trace page, fetched through the proxy, must report WARP and an IPv6 exit."""
