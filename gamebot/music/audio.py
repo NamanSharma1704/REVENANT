@@ -48,11 +48,15 @@ __all__ = ["find_stream", "ffmpeg_options", "ffmpeg_path", "is_youtube", "wait_u
 # audio-only streams; tv_simply and mweb give 360p video whose sound is used. "tv" failed outright,
 # android_vr links were refused (403) and web_embedded/web_safari only offered heavy 1080p streams.
 APP_ORDER: tuple[tuple[str, ...] | None, ...] = (("visionos",), None, ("ios_producer",), ("tv_simply",), ("mweb",))
-# FFmpeg reads the song at most this much faster than real time, after a short head start. Without a
-# limit it decodes (and when needed re-encodes) several seconds at once when a song starts, which on
+# FFmpeg reads the song at most this much faster than real time, after a head start. Without a limit
+# it decodes (and when needed re-encodes) several seconds at once when a song starts, which on
 # Render's 0.15 CPU froze the audio for about 0.7 s every time. Spread out, the same work fits.
-READ_RATE = 1.2
-READ_HEAD_START_SECONDS = 1
+# The output must then be handed over in 20 ms Ogg pages (OGG_PAGE_MICROSECONDS), not FFmpeg's
+# default 1 s pages: with 1 s pages and a 1.2x / 1 s pacing the next page was often not ready in
+# time (measured with a 20 ms reader: 108 late packets in 12 s, worst 805 ms; with 20 ms pages: none).
+READ_RATE = 1.5
+READ_HEAD_START_SECONDS = 3
+OGG_PAGE_MICROSECONDS = 20_000
 # When YouTube refuses the server outright, leave it alone for a while instead of deepening the block.
 YOUTUBE_COOLDOWN_SECONDS = 5 * 60
 # A YouTube Music result this much longer or shorter than the original is probably another version.
@@ -361,7 +365,9 @@ def ffmpeg_options(stream: Stream) -> dict[str, Any]:
         before += " -headers " + shlex.quote(header_block)
     return {
         "before_options": before,
-        "options": "-vn",
+        # -loglevel error: with pacing FFmpeg notes "Resumed reading ... after a lag" about every 0.7 s
+        # (it is simply ahead of playback, waiting); at discord.py's default level that floods the logs.
+        "options": f"-vn -page_duration {OGG_PAGE_MICROSECONDS} -loglevel error",
         "codec": "copy" if stream.is_opus else None,
         "bitrate": 128,
     }

@@ -224,9 +224,11 @@ def test_ffmpeg_streams_youtube_audio_through_the_same_proxy():
 def test_ffmpeg_reads_at_a_steady_pace():
     import shlex
 
-    args = shlex.split(audio.ffmpeg_options(Stream(url="https://rr1.googlevideo.com/a"))["before_options"])
-    assert args[args.index("-readrate") + 1] == "1.2" and args[args.index("-readrate_initial_burst") + 1] == "1"
-    assert args.index("-readrate") < len(args)  # an input option, placed before -i by discord.py
+    opts = audio.ffmpeg_options(Stream(url="https://rr1.googlevideo.com/a"))
+    args = shlex.split(opts["before_options"])  # input options: discord.py puts them before -i
+    assert args[args.index("-readrate") + 1] == "1.5" and args[args.index("-readrate_initial_burst") + 1] == "3"
+    out = shlex.split(opts["options"])  # output options: small Ogg pages so a paced reader never waits a full second
+    assert out[out.index("-page_duration") + 1] == "20000" and "-vn" in out
 
 
 def test_youtube_hosts():
