@@ -246,11 +246,23 @@ The suite runs offline. Parsers are tested against real responses captured from 
 | Amazon Music | Refused with a message: its pages expose no song data. Type the song name instead |
 | Plain text | Searched on YouTube |
 
-Matching picks the YouTube upload whose length is closest to the original and whose title fits, and avoids live, cover, remix, slowed and similar versions unless the original title asks for them. Up to 100 songs are taken from one link and the queue holds 500. YouTube audio is passed to Discord without re-encoding, which keeps CPU use low on small hosts.
+Audio only ever comes from YouTube, or from the link you pasted (a SoundCloud link plays from SoundCloud); nothing is swapped in from other services. For Spotify, Apple Music, Deezer and Tidal songs the bot first looks in YouTube Music's catalogue of official recordings and checks the length; otherwise it picks the YouTube upload whose length is closest to the original and whose title fits, avoiding live, cover, remix, slowed and similar versions unless the original title asks for them. Up to 100 songs are taken from one link and the queue holds 500. YouTube audio is passed to Discord without re-encoding, which keeps CPU use low on small hosts.
 
 YouTube links only start working about 5 seconds after they are issued, so the first song takes a few seconds to start; the next song is prepared while the current one plays. The bot leaves after `MUSIC_IDLE_MINUTES` (default 5) with nothing playing, or 2 minutes after everyone else leaves the channel.
 
 About 90 seconds after starting, the bot checks that it can find a song on YouTube and that FFmpeg can read it. The result is under `music.self_test` in `/healthz`, along with the last playback problem, so you can check a deployment without its logs.
+
+### YouTube on cloud hosts (Cloudflare WARP)
+
+YouTube answers data-center addresses such as Render's with "Sign in to confirm you're not a bot". No Google account is used to get around this. Instead the Docker image includes two open-source tools, [wgcf](https://github.com/ViRb3/wgcf) and [wireproxy](https://github.com/windtf/wireproxy) (pinned versions, checked against their published SHA-256), and at start the bot:
+
+1. registers an anonymous Cloudflare WARP device (no email or login; this accepts Cloudflare's terms for that device),
+2. writes an **IPv6-only** tunnel profile: in testing YouTube bot-checked WARP's IPv4 exits but accepted its IPv6 ones, and YouTube ties each audio link to the address that requested it, so lookups and audio must leave from the same IPv6 address,
+3. runs the tunnel as a proxy that only the bot itself can reach (127.0.0.1), restarting it if it stops.
+
+Only YouTube lookups and YouTube audio use it; Discord, the game feeds and Spotify/Apple lookups stay direct. Each audio link is tried before playing, and if YouTube refuses it the bot asks again as other YouTube apps (iOS, TV, mobile web). If YouTube refuses the server outright, the player stops with a message and YouTube is left alone for 5 minutes.
+
+`music.warp` in `/healthz` shows whether the tunnel runs and through which Cloudflare location; `music.youtube` counts songs another app rescued. Set `YOUTUBE_WARP=off` to go direct. Without the tools (a local run outside Docker) the tunnel is skipped automatically, which is fine on a home connection.
 
 ## Known limitations
 
@@ -258,6 +270,6 @@ About 90 seconds after starting, the bot checks that it can find a song on YouTu
 * **Deals are ordered by ITAD's `rank` sort** (most popular games first). It is accepted by the API but not in ITAD's documented examples, so if ITAD ever rejects it the bot logs a warning and falls back to the default order. Set `DEALS_SORT=default` to opt out.
 * **The Game Pass parser depends on Xbox Wire's article layout**, which has been stable from July to November 2026. If Xbox changes it, posts will still appear under `/gamepass recent` but individual games may not be extracted until the parser is updated. `/status` and the logs show the number of catalogue posts found.
 * Game Pass dates come without a year or time; the year is inferred from the post date and the day is evaluated in `TIMEZONE`.
-* **YouTube sometimes blocks cloud servers** with a "confirm you're not a bot" page. The player then asks again posing as other YouTube apps (iOS, TV, mobile web). If all of them are refused, it skips YouTube for 15 minutes and plays songs from SoundCloud (skipping its 30-second previews); a pasted YouTube link is then matched on SoundCloud by its title. `music.youtube` in `/healthz` shows how often another app helped and whether YouTube is currently skipped.
+* **Music depends on YouTube accepting WARP's IPv6 addresses.** That held in testing on 30 Nov 2026, but YouTube could start checking them too. The player would then stop with a "YouTube is refusing this server" message (it never plays substitutes), and the remaining options are hosting the bot on a home connection or a paid residential proxy.
 * **There is no volume command.** Audio is passed through without re-encoding to save CPU; each listener can set the bot's volume in Discord (right-click the bot, User Volume).
 * Spotify playlist links give the first 50 songs (the most Spotify shares without an API key).

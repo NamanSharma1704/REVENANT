@@ -20,7 +20,8 @@ from gamebot.music.audio import YOUTUBE, check_playback, ffmpeg_options, ffmpeg_
 from gamebot.music.models import Stream, Track
 from gamebot.music.queue import MusicQueue
 from gamebot.music.sources import MusicResolver, spotify_track_artwork
-from gamebot.music.ytdl import deno_path
+from gamebot.music.warp import start_tunnel, stop_tunnel, tunnel_status
+from gamebot.music.ytdl import BotCheckError, deno_path
 from gamebot.music.views import MusicControls, finished_embed, now_playing_embed, queue_pages
 from gamebot.music.voice import TrackedVoiceClient, VoiceLog, voice_diagnostics, without_ids
 
@@ -60,6 +61,7 @@ class GuildPlayer:
         self._done = asyncio.Event()
         self._skip = False
         self._failures = 0
+        self._stop_reason: str | None = None
         self._started = 0.0
         self._paused_at: float | None = None
         self._paused_total = 0.0
@@ -228,7 +230,7 @@ class GuildPlayer:
                     continue
                 await self._play(track)
                 if self._failures >= MAX_FAILURES_IN_A_ROW:
-                    reason = "Stopped after several songs in a row could not be played."
+                    reason = self._stop_reason or "Stopped after several songs in a row could not be played."
                     break
         except asyncio.CancelledError:
             raise
@@ -261,9 +263,6 @@ class GuildPlayer:
 
         self.stream = stream
         track.played_via = stream.via
-        if stream.via != "YouTube" and stream.note:
-            self.manager.youtube_fallbacks += 1
-            self.manager.last_youtube_error = without_ids(stream.note)
         track.duration = track.duration or stream.duration
         track.artwork = track.artwork or stream.artwork
         try:
@@ -308,6 +307,16 @@ class GuildPlayer:
         self._failures = 0
 
     async def _failed(self, track: Track, exc: BaseException | None) -> None:
+        if isinstance(exc, BotCheckError):
+            # Every other song would fail the same way, so stop instead of skipping through the queue.
+            self._failures = MAX_FAILURES_IN_A_ROW
+            self._stop_reason = (
+                "Stopped: YouTube is refusing this server right now, so no song can play. "
+                "Try `/play` again in a few minutes."
+            )
+            self.manager.last_problem = f"{time.strftime('%Y-%m-%d %H:%M:%S')} UTC: {exc}"[:300]
+            log.warning("YouTube refused the server in guild %s: %s", self.guild.id, exc)
+            return
         self._failures += 1
         self._skip = True  # never loop a song that cannot play
         self.manager.last_problem = f"{time.strftime('%Y-%m-%d %H:%M:%S')} UTC: {exc}"[:300]
@@ -426,9 +435,11 @@ class MusicManager:
         self.voice_log = VoiceLog.install()
         self.self_test: dict[str, Any] = {"ok": None, "status": "waiting"}
         self.last_problem: str | None = None
-        self.youtube_fallbacks = 0  # songs that had to come from SoundCloud
-        self.last_youtube_error: str | None = None
         self._self_test_task: asyncio.Task | None = None
+
+    def start_warp(self, state_dir) -> None:
+        """Start the WARP tunnel for YouTube in the background (skipped when the tools are missing)."""
+        start_tunnel(state_dir)
 
     def start_self_test(self, delay: float = 90) -> None:
         async def run() -> None:
@@ -451,9 +462,8 @@ class MusicManager:
             "js_runtime": deno_path() is not None,
             "self_test": self.self_test,
             "last_problem": self.last_problem,
-            "youtube_fallbacks": self.youtube_fallbacks,
-            "last_youtube_error": self.last_youtube_error or without_ids(YOUTUBE.last_error),
-            "youtube": YOUTUBE.health(),
+            "warp": tunnel_status(),
+            "youtube": {**YOUTUBE.health(), "last_refusal": without_ids(YOUTUBE.last_error)},
             "sessions": [player.diagnostics() for player in self.players.values()],
             "voice_log": list(self.voice_log.lines),
         }
@@ -480,6 +490,7 @@ class MusicManager:
             self._self_test_task.cancel()
         for guild_id in list(self.players):
             await self.stop(guild_id, message)
+        await stop_tunnel()
 
     async def handle_button(self, interaction: discord.Interaction, key: str) -> None:
         """Clicks on the Now Playing card. Only listeners in the bot's voice channel may change playback."""

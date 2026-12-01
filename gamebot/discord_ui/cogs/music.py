@@ -54,6 +54,7 @@ class Music(commands.Cog):
     async def cog_load(self) -> None:
         self.bot.music = self.manager
         self.bot.add_view(MusicControls(self.manager))  # cards from before a restart still answer
+        self.manager.start_warp(self.bot.settings.database_path.parent / "warp")
         self.manager.start_self_test()
 
     async def cog_unload(self) -> None:

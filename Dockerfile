@@ -10,10 +10,27 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# FFmpeg streams music audio to Discord.
+# FFmpeg streams music audio to Discord; curl fetches the WARP tools below.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
+    && apt-get install -y --no-install-recommends ffmpeg curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+# Cloudflare WARP tools for YouTube traffic (see gamebot/music/warp.py): wgcf registers an
+# anonymous device, wireproxy runs the tunnel as a local proxy. Pinned releases, and the
+# build stops if a download doesn't match its published SHA-256 checksum.
+ARG WGCF_VERSION=2.3.1
+ARG WGCF_SHA256=4fb7a136aa470ece11d17949c7db07b040ec9c604742dc8680bcf1889f85d0c8
+ARG WIREPROXY_VERSION=1.1.3
+ARG WIREPROXY_SHA256=e88c1d090740373fc606c1bafd81d9a5eadc642cce5667616e20e9d7a444f51c
+RUN curl -fsSL -o /usr/local/bin/wgcf \
+        "https://github.com/ViRb3/wgcf/releases/download/v${WGCF_VERSION}/wgcf_${WGCF_VERSION}_linux_amd64" \
+    && echo "${WGCF_SHA256}  /usr/local/bin/wgcf" | sha256sum -c - \
+    && curl -fsSL -o /tmp/wireproxy.tar.gz \
+        "https://github.com/windtf/wireproxy/releases/download/v${WIREPROXY_VERSION}/wireproxy_linux_amd64.tar.gz" \
+    && echo "${WIREPROXY_SHA256}  /tmp/wireproxy.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/wireproxy.tar.gz -C /usr/local/bin wireproxy \
+    && rm /tmp/wireproxy.tar.gz \
+    && chmod 755 /usr/local/bin/wgcf /usr/local/bin/wireproxy
 
 COPY requirements.txt .
 RUN pip install -r requirements.txt

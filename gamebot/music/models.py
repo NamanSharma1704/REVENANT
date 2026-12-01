@@ -67,4 +67,7 @@ class Stream:
     artwork: str | None = None
     # YouTube links only start working a few seconds after they are issued (403 before that).
     available_at: float | None = None
-    note: str | None = None  # e.g. why YouTube was skipped when SoundCloud was used instead
+    note: str | None = None
+    # The proxy the link was fetched through (the WARP tunnel). YouTube links only work from
+    # the address that asked for them, so FFmpeg must stream through the same proxy.
+    proxy: str | None = None

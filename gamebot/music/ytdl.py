@@ -4,6 +4,9 @@ yt-dlp is synchronous and CPU heavy, so every call runs in a worker thread and
 never blocks Discord. YouTube needs a JavaScript runtime to solve its
 challenges; yt-dlp supports Deno 2.3+ (installed from PyPI, see requirements)
 or Node 22+.
+
+Requests to YouTube go through the WARP tunnel when it runs (see warp.py);
+every other site is reached directly.
 """
 
 from __future__ import annotations
@@ -16,10 +19,12 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yt_dlp
 
 from gamebot.http import SourceError
+from gamebot.music.warp import youtube_proxy
 
 log = logging.getLogger(__name__)
 
@@ -30,6 +35,18 @@ CACHE_DIR = os.environ.get("YTDL_CACHE_DIR") or str(Path(tempfile.gettempdir()) 
 # A tiny cloud CPU should not run many extractions at once while audio is being sent.
 MAX_PARALLEL = 2
 _slots: asyncio.Semaphore | None = None
+
+
+AUTO = "auto"  # proxy argument: the WARP tunnel for YouTube, direct for everything else
+
+
+def is_youtube(url: str) -> bool:
+    host = urlsplit(url).netloc.lower().split(":")[0]
+    return host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com")
+
+
+def is_youtube_request(url: str) -> bool:
+    return url.startswith(("ytsearch", "ytmsearch")) or is_youtube(url)
 
 
 class BotCheckError(SourceError):
@@ -44,7 +61,9 @@ def deno_path() -> str | None:
     return str(candidate) if candidate.exists() else None
 
 
-def _options(*, flat: bool, limit: int | None, audio: bool, clients: tuple[str, ...] | None = None) -> dict[str, Any]:
+def _options(
+    *, flat: bool, limit: int | None, audio: bool, clients: tuple[str, ...] | None = None, proxy: str | None = None
+) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -68,6 +87,8 @@ def _options(*, flat: bool, limit: int | None, audio: bool, clients: tuple[str, 
     if clients:
         # Which YouTube apps yt-dlp poses as (default: its own choice).
         opts["extractor_args"] = {"youtube": {"player_client": list(clients)}}
+    if proxy:
+        opts["proxy"] = proxy
     return opts
 
 
@@ -89,13 +110,21 @@ def is_bot_check(text: str) -> bool:
 
 
 async def ytdl_extract(
-    url: str, *, flat: bool = False, limit: int | None = None, audio: bool = False, clients: tuple[str, ...] | None = None
+    url: str,
+    *,
+    flat: bool = False,
+    limit: int | None = None,
+    audio: bool = False,
+    clients: tuple[str, ...] | None = None,
+    proxy: str | None = AUTO,
 ) -> dict[str, Any]:
     """Run yt-dlp off the event loop. Raises SourceError (BotCheckError for YouTube's bot wall)."""
     global _slots
     if _slots is None:
         _slots = asyncio.Semaphore(MAX_PARALLEL)
-    opts = _options(flat=flat, limit=limit, audio=audio, clients=clients)
+    if proxy == AUTO:
+        proxy = await youtube_proxy() if is_youtube_request(url) else None
+    opts = _options(flat=flat, limit=limit, audio=audio, clients=clients, proxy=proxy)
     try:
         async with _slots:
             return await asyncio.to_thread(_extract, url, opts)

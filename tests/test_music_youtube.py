@@ -1,109 +1,212 @@
-"""YouTube refusing the server: other YouTube apps, the cooldown, and SoundCloud for YouTube links."""
+"""YouTube-only audio: originals first, the link check, other YouTube apps, the tunnel, and never a stand-in."""
 
 import pytest
 
-from gamebot.music import audio
-from gamebot.music.models import Track
+from gamebot.http import SourceError
+from gamebot.music import audio, ytdl
+from gamebot.music.models import Stream, Track
 from gamebot.music.ytdl import BotCheckError, is_bot_check
 
+PROXY = "http://127.0.0.1:25345"
 BOT_WALL = "[youtube] abcdefghijk: Sign in to confirm you're not a bot. Use --cookies"
-YT_AUDIO = {"url": "https://rr1.googlevideo.com/a", "acodec": "opus", "ext": "webm", "duration": 213,
-            "extractor_key": "Youtube", "title": "Song"}
-SC_AUDIO = {"url": "https://cf-media.sndcdn.com/a.mp3", "acodec": "mp3", "ext": "mp3", "duration": 213,
-            "extractor_key": "Soundcloud", "title": "Song"}
 
 
 @pytest.fixture(autouse=True)
-def fresh_youtube_state(monkeypatch):
+def fresh_state(monkeypatch):
     monkeypatch.setattr(audio, "YOUTUBE", audio.YouTubeAccess())
 
+    async def tunnel():
+        return PROXY
 
-class FakeYtdl:
-    """Answers like yt-dlp would; YouTube refuses the apps listed in `refused`."""
+    monkeypatch.setattr(audio, "youtube_proxy", tunnel)
 
-    def __init__(self, refused=("default", "ios_producer", "tv_simply", "mweb"), search_refused=False):
-        self.refused, self.search_refused, self.calls = set(refused), search_refused, []
 
-    async def __call__(self, url, *, flat=False, limit=None, audio=False, clients=None):
+class FakeYouTube:
+    """Answers like yt-dlp. `refused_apps` get the bot wall; `dead_links` apps get links that 403."""
+
+    def __init__(self, music=(), search=(), lengths=None, refused_apps=(), search_refused=False):
+        self.music, self.search, self.lengths = list(music), list(search), lengths or {}
+        self.refused_apps, self.search_refused = set(refused_apps), search_refused
+        self.calls = []
+
+    async def __call__(self, url, *, flat=False, limit=None, audio=False, clients=None, proxy=ytdl.AUTO):
         app = "+".join(clients) if clients else "default"
-        self.calls.append((url, app))
+        self.calls.append((url, app, proxy))
+        if url.startswith("https://music.youtube.com/search"):
+            if self.search_refused:
+                raise BotCheckError(BOT_WALL)
+            return {"entries": self.music}
         if url.startswith("ytsearch"):
             if self.search_refused:
                 raise BotCheckError(BOT_WALL)
-            return {"entries": [{"url": "https://www.youtube.com/watch?v=abcdefghijk", "title": "Song", "duration": 213}]}
-        if url.startswith("scsearch"):
-            return {"entries": [{"url": "https://soundcloud.com/a/song", "title": "Song", "duration": 213}]}
+            return {"entries": self.search}
         if "soundcloud.com" in url:
-            return SC_AUDIO
-        if app in self.refused:
+            preview = "preview" in url
+            return {"url": "https://cf-media.sndcdn.com/" + ("preview/a.mp3" if preview else "a.mp3"),
+                    "acodec": "mp3", "ext": "mp3", "duration": 30 if preview else 200, "extractor_key": "Soundcloud"}
+        if "unavailable" in url:
+            raise SourceError("[youtube] x: Video unavailable")
+        if app in self.refused_apps:
             raise BotCheckError(BOT_WALL)
-        return YT_AUDIO
+        return {"url": f"https://rr1.googlevideo.com/{app}", "acodec": "opus", "ext": "webm",
+                "duration": self.lengths.get(url, 189), "extractor_key": "Youtube", "title": "Song"}
 
 
-def _song():
-    return Track(title="Song", artist="Singer", duration=213)
+@pytest.fixture
+def links(monkeypatch):
+    """Apps whose audio links YouTube refuses (403)."""
+    dead = set()
+
+    async def fake_link_works(stream: Stream) -> bool:
+        return stream.url.rsplit("/", 1)[-1] not in dead
+
+    monkeypatch.setattr(audio, "link_works", fake_link_works)
+    return dead
+
+
+def _memories():
+    return Track(title="Memories", artist="Maroon 5", duration=189, source="Spotify")
+
+
+def _use(monkeypatch, fake):
+    monkeypatch.setattr(audio, "ytdl_extract", fake)
+    return fake
+
+
+# ------------------------------------------------------------------ finding the original
+
+async def test_original_comes_from_youtube_music_through_the_tunnel(monkeypatch, links):
+    fake = _use(monkeypatch, FakeYouTube(music=[
+        {"title": "Memories", "url": "https://music.youtube.com/watch?v=orig"},
+        {"title": "Sugar", "url": "https://music.youtube.com/watch?v=sugar"},
+    ]))
+    stream = await audio.find_stream(_memories())
+    assert stream.via == "YouTube" and stream.proxy == PROXY
+    assert ("https://music.youtube.com/watch?v=orig", "default", PROXY) in fake.calls
+    assert not any(url.startswith("ytsearch") for url, _, _ in fake.calls)
+
+
+async def test_remix_titles_are_not_taken_from_youtube_music(monkeypatch, links):
+    fake = _use(monkeypatch, FakeYouTube(
+        music=[{"title": "Memories (Remix)", "url": "https://music.youtube.com/watch?v=remix"}],
+        search=[{"url": "https://www.youtube.com/watch?v=cover", "title": "Memories cover", "duration": 200},
+                {"url": "https://www.youtube.com/watch?v=video", "title": "Maroon 5 - Memories (Official Video)", "duration": 195}],
+    ))
+    await audio.find_stream(_memories())
+    watched = [url for url, _, _ in fake.calls if "watch" in url]
+    assert watched == ["https://www.youtube.com/watch?v=video"]
+
+
+async def test_wrong_length_falls_back_to_a_normal_search(monkeypatch, links):
+    fake = _use(monkeypatch, FakeYouTube(
+        music=[{"title": "Memories", "url": "https://music.youtube.com/watch?v=extended"}],
+        search=[{"url": "https://www.youtube.com/watch?v=right", "title": "Maroon 5 - Memories", "duration": 189}],
+        lengths={"https://music.youtube.com/watch?v=extended": 300},
+    ))
+    stream = await audio.find_stream(_memories())
+    assert stream.via == "YouTube"
+    assert [url for url, _, _ in fake.calls if "watch" in url][-1] == "https://www.youtube.com/watch?v=right"
+
+
+def test_title_matching():
+    def match(want, got):
+        return audio.title_matches(Track(title=want), got)
+
+    assert match("Kesariya", 'Kesariya (From "Brahmastra")')
+    assert match("Get Lucky (feat. Pharrell Williams & Nile Rodgers)", "Get Lucky (feat. Pharrell Williams and Nile Rodgers)")
+    assert not match("Memories", "Memories (Remix)")
+    assert not match("Treat You Better", "In My Blood")
+    assert match("Numb (Live)", "Numb (Live)")
+
+
+# ------------------------------------------------------------------ refusals
+
+async def test_a_refused_audio_link_is_retried_as_another_app(monkeypatch, links):
+    links.add("default")  # e.g. "Treat You Better": the default apps' link 403s even from home
+    fake = _use(monkeypatch, FakeYouTube())
+    stream = await audio.find_stream(Track(title="x", playable_url="https://www.youtube.com/watch?v=t"))
+    assert stream.url.endswith("/ios_producer") and audio.YOUTUBE.rescued == 1
+    assert [app for url, app, _ in fake.calls] == ["default", "ios_producer"]
+
+
+async def test_full_refusal_stops_and_leaves_youtube_alone(monkeypatch, links):
+    fake = _use(monkeypatch, FakeYouTube(refused_apps={"default", "ios_producer", "tv_simply", "mweb"}))
+    track = Track(title="x", playable_url="https://www.youtube.com/watch?v=t")
+    with pytest.raises(BotCheckError, match="refusing this server"):
+        await audio.find_stream(track)
+    assert audio.YOUTUBE.blocked and audio.YOUTUBE.blocks == 1
+    fake.calls.clear()
+    with pytest.raises(BotCheckError):
+        await audio.find_stream(track)
+    assert fake.calls == []  # not asked again during the pause
+
+
+async def test_refused_search_pauses_youtube(monkeypatch, links):
+    _use(monkeypatch, FakeYouTube(search_refused=True))
+    with pytest.raises(BotCheckError):
+        await audio.find_stream(_memories())
+    assert audio.YOUTUBE.blocked
+
+
+async def test_no_other_service_is_ever_used(monkeypatch, links):
+    fake = _use(monkeypatch, FakeYouTube(search_refused=True))
+    with pytest.raises(BotCheckError):
+        await audio.find_stream(_memories())
+    assert not any("scsearch" in url or "soundcloud" in url for url, _, _ in fake.calls)
+
+
+async def test_unavailable_videos_are_not_retried(monkeypatch, links):
+    fake = _use(monkeypatch, FakeYouTube())
+    with pytest.raises(SourceError, match="unavailable"):
+        await audio.find_stream(Track(title="x", playable_url="https://www.youtube.com/watch?v=unavailable"))
+    assert len(fake.calls) == 1
+
+
+async def test_pasted_soundcloud_links_play_but_previews_are_refused(monkeypatch, links):
+    _use(monkeypatch, FakeYouTube())
+    stream = await audio.find_stream(Track(title="x", playable_url="https://soundcloud.com/a/song", source="SoundCloud"))
+    assert stream.via == "SoundCloud" and stream.proxy is None
+    with pytest.raises(SourceError, match="30-second preview"):
+        await audio.find_stream(Track(title="x", playable_url="https://soundcloud.com/a/preview", source="SoundCloud"))
 
 
 def test_bot_wall_and_rate_limit_are_recognised():
-    assert is_bot_check("ERROR: [youtube] x: Sign in to confirm you’re not a bot.")
+    assert is_bot_check("ERROR: [youtube] x: Sign in to confirm you're not a bot.")
     assert is_bot_check("This content isn't available, try again later. The current session has been rate-limited by YouTube")
     assert not is_bot_check("Video unavailable")
 
 
-async def test_another_youtube_app_rescues_a_refused_song(monkeypatch):
-    fake = FakeYtdl(refused=("default",))
-    monkeypatch.setattr(audio, "ytdl_extract", fake)
-    stream = await audio.find_stream(_song())
-    assert stream.via == "YouTube" and audio.YOUTUBE.rescued == 1 and not audio.YOUTUBE.blocked
-    assert [app for url, app in fake.calls if "watch" in url] == ["default", "ios_producer"]
+# ------------------------------------------------------------------ the tunnel
+
+async def test_only_youtube_requests_use_the_tunnel(monkeypatch):
+    seen = {}
+
+    async def tunnel():
+        return PROXY
+
+    def fake_extract(url, opts):
+        seen[url] = opts.get("proxy")
+        return {}
+
+    monkeypatch.setattr(ytdl, "youtube_proxy", tunnel)
+    monkeypatch.setattr(ytdl, "_extract", fake_extract)
+    for url in ("https://www.youtube.com/watch?v=x", "https://music.youtube.com/search?q=x#songs", "ytsearch5:x",
+                "https://youtu.be/x", "https://soundcloud.com/a/b", "https://bandcamp.com/x"):
+        await ytdl.ytdl_extract(url)
+    assert seen["https://www.youtube.com/watch?v=x"] == PROXY and seen["ytsearch5:x"] == PROXY
+    assert seen["https://music.youtube.com/search?q=x#songs"] == PROXY and seen["https://youtu.be/x"] == PROXY
+    assert seen["https://soundcloud.com/a/b"] is None and seen["https://bandcamp.com/x"] is None
+    await ytdl.ytdl_extract("https://www.youtube.com/watch?v=direct", proxy=None)
+    assert seen["https://www.youtube.com/watch?v=direct"] is None
 
 
-async def test_full_refusal_uses_soundcloud_and_pauses_youtube(monkeypatch):
-    fake = FakeYtdl()
-    monkeypatch.setattr(audio, "ytdl_extract", fake)
-    stream = await audio.find_stream(_song())
-    assert stream.via == "SoundCloud" and "not a bot" in stream.note
-    assert audio.YOUTUBE.blocked and audio.YOUTUBE.blocks == 1
+def test_ffmpeg_streams_youtube_audio_through_the_same_proxy():
+    import shlex
 
-    fake.calls.clear()
-    stream = await audio.find_stream(_song())  # during the pause YouTube isn't asked at all
-    assert stream.via == "SoundCloud" and not any(app for url, app in fake.calls if "youtube" in url or "ytsearch" in url)
-
-
-async def test_refused_search_pauses_youtube_without_retrying_apps(monkeypatch):
-    fake = FakeYtdl(search_refused=True)
-    monkeypatch.setattr(audio, "ytdl_extract", fake)
-    stream = await audio.find_stream(_song())
-    assert stream.via == "SoundCloud" and audio.YOUTUBE.blocked
-    assert sum(url.startswith("ytsearch") for url, _ in fake.calls) == 1
-
-
-async def test_youtube_link_falls_back_to_soundcloud_by_title(monkeypatch):
-    fake = FakeYtdl()
-    monkeypatch.setattr(audio, "ytdl_extract", fake)
-    track = Track(title="Rick Astley - Never Gonna Give You Up (Official Video) [4K]", artist="Rick Astley",
-                  duration=213, playable_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ")
-    stream = await audio.find_stream(track)
-    assert stream.via == "SoundCloud"
-    assert ("scsearch5:Rick Astley Never Gonna Give You Up", "default") in fake.calls
-
-
-async def test_non_youtube_links_are_not_retried(monkeypatch):
-    fake = FakeYtdl()
-    monkeypatch.setattr(audio, "ytdl_extract", fake)
-    track = Track(title="x", playable_url="https://soundcloud.com/a/song", source="SoundCloud")
-    stream = await audio.find_stream(track)
-    assert stream.via == "SoundCloud" and len(fake.calls) == 1
-
-
-def test_video_titles_become_song_searches():
-    def clean(title):
-        return audio.song_from_video(Track(title=title, artist="T-Series", playable_url="u")).search_query
-
-    assert clean("Kesariya - Brahmāstra | Ranbir Kapoor | Alia Bhatt | Pritam | Arijit Singh") == \
-        "Kesariya Brahmāstra Ranbir Kapoor Alia Bhatt Pritam Arijit Singh"
-    assert clean("Daft Punk - Get Lucky (Official Audio) ft. Pharrell Williams") == "Daft Punk Get Lucky ft. Pharrell Williams"
-    assert clean("Song \u2014 Artist (Lyrics)") == "Song Artist"
+    opts = audio.ffmpeg_options(Stream(url="https://rr1.googlevideo.com/a", proxy=PROXY, is_opus=True))
+    args = shlex.split(opts["before_options"])
+    assert args[args.index("-http_proxy") + 1] == PROXY
+    assert "-http_proxy" not in audio.ffmpeg_options(Stream(url="https://cf-media.sndcdn.com/a.mp3"))["before_options"]
 
 
 def test_youtube_hosts():

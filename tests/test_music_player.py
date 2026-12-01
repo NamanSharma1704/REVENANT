@@ -14,6 +14,7 @@ from gamebot.music import player as player_mod
 from gamebot.music.models import Collection, Resolved, Stream, Track
 from gamebot.music.player import MusicManager
 from gamebot.music.queue import MusicQueue
+from gamebot.music.ytdl import BotCheckError
 from gamebot.music.views import (
     MusicControls,
     added_embed,
@@ -109,24 +110,6 @@ async def test_wait_until_ready_waits_for_youtube(monkeypatch):
     await audio.wait_until_ready(Stream(url="u", available_at=time.time() - 5))
     await audio.wait_until_ready(Stream(url="u"))
     assert len(slept) == 1 and 4.5 < slept[0] <= 5.5
-
-
-async def test_soundcloud_previews_are_skipped(monkeypatch):
-    calls = []
-
-    async def fake_extract(url, **kwargs):
-        calls.append(url)
-        if url.startswith("ytsearch"):
-            raise audio.SourceError("Sign in to confirm you're not a bot")
-        if url.startswith("scsearch"):
-            return {"entries": [{"url": "https://soundcloud.com/a/preview", "title": "Song", "duration": 30},
-                                {"url": "https://soundcloud.com/a/full", "title": "Song", "duration": 200}]}
-        return {"url": "https://cf-media.sndcdn.com/full.mp3", "acodec": "mp3", "ext": "mp3", "duration": 200,
-                "extractor_key": "Soundcloud", "title": "Song"}
-
-    monkeypatch.setattr(audio, "ytdl_extract", fake_extract)
-    stream = await audio.find_stream(Track(title="Song", artist="A", duration=200))
-    assert stream.via == "SoundCloud" and calls[-1] == "https://soundcloud.com/a/full"
 
 
 # ------------------------------------------------------------------ the card
@@ -261,6 +244,8 @@ def fake_audio(monkeypatch):
         found.append(track.title)
         if track.title == "broken":
             raise SourceError("no match")
+        if track.title == "refused":
+            raise BotCheckError("YouTube is refusing this server right now")
         return Stream(url=f"stream:{track.title}", via="YouTube", duration=track.duration)
 
     monkeypatch.setattr(player_mod, "find_stream", fake_find)
@@ -308,6 +293,18 @@ async def test_unplayable_song_is_skipped_once_with_a_notice(fake_audio):
     assert fake_audio.count("broken") == 1
     assert any("Skipped **broken" in (m.kwargs["content"] or "") for m in player.channel.sent)
     await manager.stop(1, None)
+
+
+async def test_youtube_refusing_the_server_stops_instead_of_skipping_everything(fake_audio):
+    voice = FakeVoice()
+    manager, player = _player(voice)
+    player.queue.add(_tracks("refused", "next", "third", duration=5))
+    player.ensure_running()
+    await _until(lambda: manager.get(1) is None)
+    assert fake_audio == ["refused"] and voice.played == []  # the rest of the queue was not tried one by one
+    card = player.channel.sent[0]
+    assert "refusing this server" in card.edits[-1]["embed"].description
+    assert voice.disconnected
 
 
 async def test_skip_and_pause_controls(fake_audio):
