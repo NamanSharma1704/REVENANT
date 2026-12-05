@@ -1,31 +1,55 @@
-"""A short history of music problems, newest last, shown in /healthz.
+"""Short histories of music problems and of the latest songs, newest last, shown in /healthz.
 
-Each entry has the time, a kind ("skipped", "stream cut", "lookup retried",
-"youtube refused") and the error text with video ids and links removed, so
-the public health page never reveals what anyone played.
+A problem has the time, a kind ("skipped", "stream cut", "stalled", "lookup
+retried", "youtube refused", "voice lost", "player crashed", "play failed",
+"join failed") and the error text. A song entry says how it ended ("finished",
+"skipped", "cut short", ...) with how long it waited for audio, how long it
+played and how evenly the audio went out. Video ids, links and quoted search
+text are removed and song names never stored, so the public health page never
+reveals what anyone played.
 """
 
 from __future__ import annotations
 
 import collections
+import re
 import time
 from typing import Any
 
 from gamebot.music.voice import without_ids
 
-PROBLEMS: collections.deque[dict[str, str]] = collections.deque(maxlen=10)
+PROBLEMS: collections.deque[dict[str, str]] = collections.deque(maxlen=20)
+SONGS: collections.deque[dict[str, Any]] = collections.deque(maxlen=15)
+
+_QUOTED = re.compile(r'"[^"\n]*"')  # yt-dlp quotes the search text: query "artist title" page 1
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+
+
+def scrub(text: str | None) -> str:
+    """Error text without video ids, links or quoted search text."""
+    return _QUOTED.sub('"…"', without_ids(str(text or "")) or "")[:300]
 
 
 def note(kind: str, text: str) -> None:
-    PROBLEMS.append({
-        "at": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()),
-        "kind": kind,
-        "what": (without_ids(str(text)) or "")[:300],
-    })
+    PROBLEMS.append({"at": _now(), "kind": kind, "what": scrub(text)})
 
 
 def recent() -> list[dict[str, Any]]:
     return list(PROBLEMS)
+
+
+def song(outcome: str, **details: Any) -> None:
+    """One song (or one attempt at it): how it ended, never what it was. Details that are None are left out."""
+    entry: dict[str, Any] = {"at": _now(), "outcome": outcome}
+    entry.update({key: value for key, value in details.items() if value is not None})
+    SONGS.append(entry)
+
+
+def recent_songs() -> list[dict[str, Any]]:
+    return list(SONGS)
 
 
 class TailBuffer:

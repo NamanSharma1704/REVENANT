@@ -565,8 +565,84 @@ def test_problem_history_hides_video_ids_and_links():
     from gamebot.music import diag
 
     diag.PROBLEMS.clear()
-    for n in range(12):
+    for n in range(25):
         diag.note("skipped", f"[youtube] abcdefghijk: Video {n} unavailable, see https://example.com/x")
     history = diag.recent()
-    assert len(history) == 10 and history[-1]["what"].startswith("[youtube] Video 11")
+    assert len(history) == 20 and history[-1]["what"].startswith("[youtube] Video 24")
     assert "abcdefghijk" not in str(history) and "https://" not in str(history)
+    # yt-dlp quotes the search text in its errors: the song name must not reach the public page.
+    diag.note("stalled", 'search: query "Udit Narayan Kaho Naa Pyar Hai" page 1: Read timed out')
+    assert "Udit" not in str(diag.recent()) and "Read timed out" in diag.recent()[-1]["what"]
+
+
+async def test_song_history_says_how_songs_ended_without_naming_them(fake_audio):
+    from gamebot.music import diag
+
+    diag.SONGS.clear()
+    voice = FakeVoice()
+    manager, player = _player(voice)
+    player.queue.add(_tracks("Secret Song", "broken", "Other Song", duration=5))
+    player.ensure_running()
+    await _until(lambda: len(diag.recent_songs()) == 3)
+    outcomes = [s["outcome"] for s in diag.recent_songs()]
+    assert outcomes == ["finished", "lookup failed", "finished"]
+    assert all("waited_s" in s for s in diag.recent_songs())
+    assert "Song" not in str(diag.recent_songs()) and "broken" not in str(diag.recent_songs())
+    assert manager.health()["recent_songs"] == diag.recent_songs()
+    await manager.stop(1, None)
+
+
+async def test_spotify_cover_lookup_never_holds_up_the_audio(fake_audio, monkeypatch):
+    """Spotify's oEmbed can be slow (the shared HTTP client retries for minutes); the song must not wait for it."""
+
+    class SlowSpotify:
+        async def get_json(self, url, **kwargs):
+            await asyncio.sleep(30)
+
+    monkeypatch.setattr(player_mod, "ARTWORK_WAIT_SECONDS", 0.05)
+    voice = FakeVoice()
+    manager, player = _player(voice)
+    manager.http = SlowSpotify()
+    track = Track(title="spotify song", duration=5, source="Spotify", url="https://open.spotify.com/track/abc")
+    player.queue.add([track])
+    started = time.monotonic()
+    player.ensure_running()
+    await _until(lambda: voice.played == ["stream:spotify song"], timeout=2)
+    assert time.monotonic() - started < 1.5
+    await manager.stop(1, None)
+
+
+async def test_a_song_waits_for_a_dropped_voice_connection_to_come_back(fake_audio):
+    voice = FakeVoice()
+    voice.disconnected = True  # discord.py is reconnecting
+    manager, player = _player(voice)
+    player.queue.add(_tracks("one", duration=5))
+    player.ensure_running()
+    await asyncio.sleep(0.2)
+    assert voice.played == []  # not dropped: waiting
+    voice.disconnected = False
+    await _until(lambda: voice.played == ["stream:one"])
+    await manager.stop(1, None)
+
+
+async def test_voice_that_never_comes_back_stops_the_player_with_a_message(fake_audio, monkeypatch):
+    from gamebot.music import diag
+
+    monkeypatch.setattr(player_mod, "VOICE_RECONNECT_SECONDS", 0.1)
+    voice = FakeVoice()
+    voice.disconnected = True
+    manager, player = _player(voice)
+    player.queue.add(_tracks("one", "two", "three", duration=5))
+    player.ensure_running()
+    card = None
+
+    def told():
+        nonlocal card
+        card = player.channel.sent[-1] if player.channel.sent else None
+        return card is not None and any(
+            "voice connection was lost" in card_parts(e["view"])[0] for e in card.edits if e.get("view")
+        )
+
+    await _until(told)
+    assert player.closed and voice.played == [] and fake_audio == ["one"]  # one lookup, not the whole queue
+    assert diag.recent()[-1]["kind"] == "voice lost"

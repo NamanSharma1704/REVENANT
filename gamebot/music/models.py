@@ -73,3 +73,5 @@ class Stream:
     # The proxy the link was fetched through (the WARP tunnel). YouTube links only work from
     # the address that asked for them, so FFmpeg must stream through the same proxy.
     proxy: str | None = None
+    # The YouTube app yt-dlp posed as to get the link ("visionos", "default", ...), for /healthz.
+    client: str | None = None

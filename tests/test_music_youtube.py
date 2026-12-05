@@ -13,12 +13,20 @@ BOT_WALL = "[youtube] abcdefghijk: Sign in to confirm you're not a bot. Use --co
 
 @pytest.fixture(autouse=True)
 def fresh_state(monkeypatch):
+    """Returns the tunnel checks that stalled requests asked for."""
     monkeypatch.setattr(audio, "YOUTUBE", audio.YouTubeAccess())
+    checks = []
 
     async def tunnel():
         return PROXY
 
+    async def recheck(reason):
+        checks.append(reason)
+        return True
+
     monkeypatch.setattr(audio, "youtube_proxy", tunnel)
+    monkeypatch.setattr(audio, "recheck_tunnel", recheck)
+    return checks
 
 
 class FakeYouTube:
@@ -330,19 +338,126 @@ async def test_a_403_during_lookup_tries_the_next_app(monkeypatch, links):
     assert [app for _, app, _ in fake.calls] == ["visionos", "default", "ios_producer"]
 
 
-async def test_a_stalled_search_is_tried_once_more(monkeypatch, links):
-    calls = []
+# ------------------------------------------------------------------ stalls (network hiccups, not refusals)
 
-    async def flaky(url, **kw):
-        calls.append(url)
-        if url.startswith("https://music.youtube.com/search") and len(calls) == 1:
-            raise SourceError("Unable to download API page: Read timed out. (read timeout=15.0)")
-        return await FakeYouTube(music=[{"title": "Memories", "url": "https://music.youtube.com/watch?v=orig"}])(url, **kw)
+STALL = 'query "Maroon 5 Memories" page 1: Unable to download API page: Read timed out. (read timeout=8)'
+
+
+class StallingYouTube(FakeYouTube):
+    """Stalls the first `stalls` requests whose URL starts with `prefix`."""
+
+    def __init__(self, prefix, stalls=1, **kw):
+        super().__init__(**kw)
+        self.prefix, self.stalls = prefix, stalls
+
+    async def __call__(self, url, **kw):
+        if url.startswith(self.prefix) and self.stalls:
+            self.stalls -= 1
+            clients = kw.get("clients")
+            self.calls.append((url, "+".join(clients) if clients else "default", kw.get("proxy")))
+            raise SourceError(STALL)
+        return await super().__call__(url, **kw)
+
+
+async def test_a_stalled_youtube_music_search_goes_straight_to_the_normal_search(monkeypatch, links, fresh_state):
+    fake = _use(monkeypatch, StallingYouTube(
+        "https://music.youtube.com/search",
+        search=[{"url": "https://www.youtube.com/watch?v=right", "title": "Maroon 5 - Memories (Official Audio)", "duration": 189}],
+    ))
+    stream = await audio.find_stream(_memories())
+    assert stream.via == "YouTube" and fresh_state == ["search stalled"]  # the tunnel was checked
+    music_searches = [u for u, _, _ in fake.calls if u.startswith("https://music.youtube.com/search")]
+    assert len(music_searches) == 1  # not asked again: www.youtube.com is the second try
+    assert [u for u, _, _ in fake.calls if "watch" in u] == ["https://www.youtube.com/watch?v=right"]
+
+
+async def test_a_stalled_normal_search_is_tried_once_more(monkeypatch, fresh_state):
+    fake = _use(monkeypatch, StallingYouTube("ytsearch", search=[{"url": "https://www.youtube.com/watch?v=k"}]))
+    found = await audio.youtube_lookup("ytsearch1:Kesariya Arijit Singh")
+    assert found["entries"] and len(fake.calls) == 2 and fresh_state == ["search stalled"]
+
+
+async def test_a_refused_search_is_tried_once_more_without_a_tunnel_check(monkeypatch, fresh_state):
+    tries = []
+
+    async def forbidden_once(url, **kw):
+        tries.append(url)
+        if len(tries) == 1:
+            raise SourceError("Unable to download API page: HTTP Error 403: Forbidden")
+        return {"entries": []}
 
     async def no_wait(seconds):
         return None
 
-    monkeypatch.setattr(audio, "ytdl_extract", flaky)
+    monkeypatch.setattr(audio, "ytdl_extract", forbidden_once)
     monkeypatch.setattr(audio.asyncio, "sleep", no_wait)
-    stream = await audio.find_stream(_memories())
-    assert stream.via == "YouTube" and sum(u.startswith("https://music.youtube.com/search") for u in calls) == 2
+    await audio.youtube_lookup("ytsearch1:x")
+    assert len(tries) == 2 and fresh_state == []
+
+
+async def test_a_stalled_audio_lookup_is_asked_again_as_the_same_app(monkeypatch, links, fresh_state):
+    fake = _use(monkeypatch, StallingYouTube("https://www.youtube.com/watch"))
+    stream = await audio.find_stream(Track(title="x", playable_url="https://www.youtube.com/watch?v=t"))
+    assert stream.is_opus and stream.client == "visionos"
+    assert [app for _, app, _ in fake.calls] == ["visionos", "visionos"] and fresh_state == ["visionos stalled"]
+
+
+async def test_youtube_that_keeps_stalling_gives_up_quickly(monkeypatch, links, fresh_state):
+    fake = _use(monkeypatch, StallingYouTube(
+        "https://music.youtube.com/watch", stalls=99,
+        music=[{"title": "Memories", "url": "https://music.youtube.com/watch?v=orig"}],
+        search=[{"url": "https://www.youtube.com/watch?v=video", "title": "Maroon 5 - Memories", "duration": 189}],
+    ))
+    with pytest.raises(audio.NoAnswer, match="didn't answer in time"):
+        await audio.find_stream(_memories())
+    # Two tries as the first app, then it stops: no other apps and no second search wait on the same stall.
+    assert [app for u, app, _ in fake.calls if "watch" in u] == ["visionos", "visionos"]
+    assert not any(u.startswith("ytsearch") for u, _, _ in fake.calls)
+
+
+def test_stalls_are_told_apart_from_refusals_and_missing_videos():
+    for text in (STALL, "Connection reset by peer", "Unable to download API page: HTTP Error 503: Service Unavailable",
+                 "Unable to connect to proxy"):
+        assert audio._is_transient(SourceError(text)), text
+    for text in ("[youtube] x: Video unavailable", "HTTP Error 403: Forbidden", "Sign in to confirm you're not a bot"):
+        assert not audio._is_transient(SourceError(text)), text
+
+
+async def test_youtube_requests_fail_fast_when_they_stall(monkeypatch):
+    seen = {}
+
+    async def tunnel():
+        return PROXY
+
+    def fake_extract(url, opts):
+        seen[url] = (opts["socket_timeout"], opts["extractor_retries"])
+        return {}
+
+    monkeypatch.setattr(ytdl, "youtube_proxy", tunnel)
+    monkeypatch.setattr(ytdl, "_extract", fake_extract)
+    await ytdl.ytdl_extract("https://www.youtube.com/watch?v=x")
+    await ytdl.ytdl_extract("ytsearch1:x", flat=True)
+    await ytdl.ytdl_extract("https://soundcloud.com/a/b")
+    assert seen["https://www.youtube.com/watch?v=x"] == seen["ytsearch1:x"] == (ytdl.YOUTUBE_SOCKET_TIMEOUT, 0)
+    assert seen["https://soundcloud.com/a/b"] == (ytdl.SOCKET_TIMEOUT, 1)
+    assert ytdl.YOUTUBE_SOCKET_TIMEOUT < ytdl.SOCKET_TIMEOUT
+
+
+async def test_a_stall_is_recognised_even_when_the_error_is_long(monkeypatch):
+    """yt-dlp's message is cut to 300 characters for display; a long song name must not hide "timed out"."""
+    import yt_dlp
+
+    def stalls(url, opts):
+        raise yt_dlp.utils.DownloadError(
+            'ERROR: [youtube:search] query "' + "very long song name " * 20 + '" page 1: '
+            "Unable to download API page: Read timed out. (read timeout=8)"
+        )
+
+    async def tunnel():
+        return PROXY
+
+    monkeypatch.setattr(ytdl, "youtube_proxy", tunnel)
+    monkeypatch.setattr(ytdl, "_extract", stalls)
+    with pytest.raises(ytdl.StalledError) as caught:
+        await ytdl.ytdl_extract("ytsearch1:x", flat=True)
+    assert len(str(caught.value)) <= 300 and audio._is_transient(caught.value)

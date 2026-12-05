@@ -27,8 +27,9 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 from gamebot.http import HttpClient, SourceError
+from gamebot.music.audio import youtube_lookup
 from gamebot.music.models import Collection, Resolved, Track
-from gamebot.music.ytdl import ytdl_extract
+from gamebot.music.ytdl import is_youtube, ytdl_extract
 
 log = logging.getLogger(__name__)
 
@@ -264,14 +265,19 @@ class MusicResolver:
         return await self._ytdl(url)
 
     async def _search(self, text: str) -> Resolved:
-        info = await ytdl_extract(f"ytsearch1:{text}", flat=True)
+        # YouTube lookups go through youtube_lookup like the player's: a stall gets one more try after the
+        # tunnel is checked, and a bot check moves the tunnel to its other exit instead of failing /play.
+        info = await youtube_lookup(f"ytsearch1:{text}")
         tracks, _ = parse_ytdl(info)
         if not tracks:
-            raise SourceError(f"No results for {text!r}")
+            raise SourceError(f'No results for "{text}"')
         return Resolved(tracks[:1])
 
     async def _ytdl(self, url: str) -> Resolved:
-        info = await ytdl_extract(url, flat=True, limit=MAX_TRACKS)
+        if is_youtube(url):
+            info = await youtube_lookup(url, limit=MAX_TRACKS)
+        else:
+            info = await ytdl_extract(url, flat=True, limit=MAX_TRACKS)
         tracks, collection = parse_ytdl(info)
         if not tracks:
             raise SourceError("Nothing playable was found at that link")

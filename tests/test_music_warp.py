@@ -1,4 +1,4 @@
-"""The WARP tunnel's settings: IPv6-only profile, private proxy, hidden keys, and skipping when not installed."""
+"""The WARP tunnel: single-family profile, private proxy, hidden keys, exit switching, stall repair, skipping when not installed."""
 
 from pathlib import Path
 
@@ -239,3 +239,72 @@ async def test_requests_wait_for_a_restarting_tunnel(monkeypatch, tmp_path):
     asyncio.create_task(come_up())
     assert await tunnel.wait_settled(2) == "http://127.0.0.1:25345"
     tunnel._task.cancel()
+
+
+# ------------------------------------------------------------------ stalled requests
+
+def _fake_tunnel(monkeypatch, tmp_path, carries_traffic):
+    """A tunnel on the real run loop with fake tools. Returns it and the exits it was started on."""
+    import asyncio
+
+    class FakeProc:
+        def __init__(self):
+            self.returncode = None
+            self._done = asyncio.Event()
+
+        def terminate(self):
+            self.returncode = 0
+            self._done.set()
+
+        def kill(self):
+            self.terminate()
+
+        async def wait(self):
+            await self._done.wait()
+            return self.returncode
+
+    async def fake_exec(*args, **kwargs):
+        return FakeProc()
+
+    tunnel = warp.WarpTunnel(tmp_path, family="ipv6")
+    started = []
+
+    async def fake_prepare(wgcf):
+        started.append(tunnel.family)
+        return tmp_path / "wireproxy.conf"
+
+    async def fake_working():
+        tunnel.colo = "FRA"
+
+    async def fake_trace():
+        return carries_traffic()
+
+    monkeypatch.setattr(warp.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(tunnel, "_prepare", fake_prepare)
+    monkeypatch.setattr(tunnel, "_wait_until_working", fake_working)
+    monkeypatch.setattr(tunnel, "_carries_traffic", fake_trace)
+    tunnel._task = asyncio.create_task(tunnel._run("wgcf", "wireproxy"))
+    return tunnel, started
+
+
+async def test_a_stall_check_leaves_a_working_tunnel_alone(monkeypatch, tmp_path):
+    tunnel, started = _fake_tunnel(monkeypatch, tmp_path, lambda: True)
+    assert await tunnel.wait_settled(2) is not None
+    assert await tunnel.recheck("search stalled") is True
+    assert await tunnel.recheck("search stalled") is True  # within a minute: no second check
+    assert started == ["ipv6"] and tunnel.rechecks == 1 and tunnel.repairs == 0
+    await tunnel.stop()
+
+
+async def test_a_tunnel_that_stopped_carrying_traffic_is_restarted_on_the_same_exit(monkeypatch, tmp_path):
+    tunnel, started = _fake_tunnel(monkeypatch, tmp_path, lambda: False)
+    assert await tunnel.wait_settled(2) is not None
+    assert await tunnel.recheck("visionos stalled") is True  # restarted, and up again
+    assert started == ["ipv6", "ipv6"] and tunnel.proxy and tunnel.family == "ipv6"
+    assert tunnel.status()["stall_repairs"] == 1 and tunnel.status()["stall_checks"] == 1
+    await tunnel.stop()
+
+
+async def test_without_a_tunnel_a_stall_check_does_nothing(monkeypatch):
+    monkeypatch.setattr(warp, "TUNNEL", None)
+    assert await warp.recheck_tunnel("search stalled") is False

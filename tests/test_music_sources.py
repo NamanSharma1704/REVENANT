@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from gamebot.http import SourceError
 from gamebot.music import sources
 from gamebot.music.sources import (
     MusicResolver,
@@ -144,14 +145,47 @@ async def test_playlist_tracks_remember_their_collection():
     assert [t.position for t in res.tracks] == [1, 2, 3] and all(t.collection is res.collection for t in res.tracks)
 
 
-async def test_text_is_searched_on_youtube(monkeypatch):
+KESARIYA = {"_type": "playlist", "extractor_key": "YoutubeSearch",
+            "entries": [{"ie_key": "Youtube", "url": "https://www.youtube.com/watch?v=k", "title": "Kesariya"}]}
+
+
+@pytest.fixture
+def youtube(monkeypatch):
+    """/play's YouTube lookups go through audio.youtube_lookup, like the player's. Returns the URLs asked for."""
+    from gamebot.music import audio
+
     seen = []
+    monkeypatch.setattr(audio, "YOUTUBE", audio.YouTubeAccess())
+
+    async def recheck(reason):
+        return True
+
+    monkeypatch.setattr(audio, "recheck_tunnel", recheck)
+    return seen
+
+
+async def test_text_is_searched_on_youtube(monkeypatch, youtube):
+    from gamebot.music import audio
 
     async def fake_extract(url, **kwargs):
-        seen.append(url)
-        return {"_type": "playlist", "extractor_key": "YoutubeSearch",
-                "entries": [{"ie_key": "Youtube", "url": "https://www.youtube.com/watch?v=k", "title": "Kesariya"}]}
+        youtube.append(url)
+        return KESARIYA
 
-    monkeypatch.setattr(sources, "ytdl_extract", fake_extract)
+    monkeypatch.setattr(audio, "ytdl_extract", fake_extract)
     res = await MusicResolver(FakeHttp()).resolve("Kesariya Arijit Singh")
-    assert seen == ["ytsearch1:Kesariya Arijit Singh"] and res.tracks[0].title == "Kesariya"
+    assert youtube == ["ytsearch1:Kesariya Arijit Singh"] and res.tracks[0].title == "Kesariya"
+
+
+async def test_a_stalled_play_search_is_tried_once_more(monkeypatch, youtube):
+    """A network hiccup used to fail /play outright; now it is asked again, like the player's searches."""
+    from gamebot.music import audio
+
+    async def stalls_once(url, **kwargs):
+        youtube.append(url)
+        if len(youtube) == 1:
+            raise SourceError("Unable to download API page: Read timed out. (read timeout=8)")
+        return KESARIYA
+
+    monkeypatch.setattr(audio, "ytdl_extract", stalls_once)
+    res = await MusicResolver(FakeHttp()).resolve("Kesariya Arijit Singh")
+    assert len(youtube) == 2 and res.tracks[0].title == "Kesariya"

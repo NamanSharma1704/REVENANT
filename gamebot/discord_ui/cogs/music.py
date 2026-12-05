@@ -21,6 +21,7 @@ from gamebot.music.player import GuildPlayer, MusicManager
 from gamebot.music.queue import LOOP_LABELS
 from gamebot.music.sources import UnsupportedLink
 from gamebot.music.card import CARD_FILENAME
+from gamebot.music.diag import note
 from gamebot.music.views import ControlButton, added_embed, queue_pages
 from gamebot.textutil import truncate
 
@@ -132,6 +133,7 @@ class Music(commands.Cog):
             await interaction.followup.send(embed=error_embed(str(exc)), ephemeral=True)
             return
         except SourceError as exc:
+            note("play failed", str(exc))
             await interaction.followup.send(embed=error_embed(f"Couldn't read that: {truncate(str(exc), 300)}"), ephemeral=True)
             return
         if not resolved.tracks:
@@ -144,6 +146,7 @@ class Music(commands.Cog):
         try:
             await player.connect(channel)
         except Exception as exc:  # timeouts, missing voice libraries, Discord errors
+            note("join failed", f"{type(exc).__name__}: {exc}")
             if player.queue.current is None and not player.queue.upcoming:
                 await self.manager.stop(guild.id, None)
             await interaction.followup.send(embed=error_embed(f"Couldn't join {channel.mention}: {exc}"), ephemeral=True)

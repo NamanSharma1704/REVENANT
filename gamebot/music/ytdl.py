@@ -40,6 +40,12 @@ AUDIO_FORMAT = "bestaudio[acodec=opus]/bestaudio/best"
 CACHE_DIR = os.environ.get("YTDL_CACHE_DIR") or str(Path(tempfile.gettempdir()) / "revenant-ytdl")
 # A tiny cloud CPU should not run many extractions at once while audio is being sent.
 MAX_PARALLEL = 2
+# How long a request may go without receiving anything. YouTube (through the tunnel) answers within a
+# second or two, so one that stays silent this long has stalled. It fails fast and without yt-dlp's own
+# retry: audio.py tries once more itself, after checking that the tunnel still carries traffic. With
+# 15 s and yt-dlp's retry, one stall used to hold a song on "Starting..." for 30 s per request.
+YOUTUBE_SOCKET_TIMEOUT = 8
+SOCKET_TIMEOUT = 15
 _slots: asyncio.Semaphore | None = None
 
 
@@ -59,6 +65,22 @@ class BotCheckError(SourceError):
     """YouTube asked to "confirm you're not a bot" (common from cloud server addresses)."""
 
 
+class StalledError(SourceError):
+    """The request stalled or its connection dropped: the network, not the video."""
+
+
+# How yt-dlp words a stall, a dropped connection or a server error.
+_STALL_WORDS = ("timed out", "timeout", "connection reset", "connection aborted", "connection refused",
+                "remote end closed", "remotedisconnected", "broken pipe", "unable to connect to proxy",
+                "tunnel connection failed", "temporary failure in name resolution",
+                "http error 500", "http error 502", "http error 503", "http error 504")
+
+
+def is_stall(text: str) -> bool:
+    text = text.lower()
+    return any(word in text for word in _STALL_WORDS)
+
+
 def deno_path() -> str | None:
     found = shutil.which("deno")
     if found:
@@ -68,16 +90,17 @@ def deno_path() -> str | None:
 
 
 def _options(
-    *, flat: bool, limit: int | None, audio: bool, clients: tuple[str, ...] | None = None, proxy: str | None = None
+    *, flat: bool, limit: int | None, audio: bool, clients: tuple[str, ...] | None = None, proxy: str | None = None,
+    youtube: bool = False,
 ) -> dict[str, Any]:
     opts: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
         "noprogress": True,
-        "socket_timeout": 15,
+        "socket_timeout": YOUTUBE_SOCKET_TIMEOUT if youtube else SOCKET_TIMEOUT,
         "retries": 2,
-        "extractor_retries": 1,
+        "extractor_retries": 0 if youtube else 1,
         "cachedir": CACHE_DIR,
     }
     deno = deno_path()
@@ -128,9 +151,10 @@ async def ytdl_extract(
     global _slots
     if _slots is None:
         _slots = asyncio.Semaphore(MAX_PARALLEL)
+    youtube = is_youtube_request(url)
     if proxy == AUTO:
-        proxy = await youtube_proxy() if is_youtube_request(url) else None
-    opts = _options(flat=flat, limit=limit, audio=audio, clients=clients, proxy=proxy)
+        proxy = await youtube_proxy() if youtube else None
+    opts = _options(flat=flat, limit=limit, audio=audio, clients=clients, proxy=proxy, youtube=youtube)
     helper = get_worker() if BACKGROUND.get() else None
     try:
         if helper is not None:
@@ -138,15 +162,12 @@ async def ytdl_extract(
             return await helper.extract(url, opts)
         async with _slots:
             return await asyncio.to_thread(_extract, url, opts)
-    except WorkerError as exc:
-        text = str(exc)
+    except (WorkerError, yt_dlp.utils.DownloadError) as exc:
+        text = str(exc)  # checked whole: _clean() keeps only the first 300 characters
         if is_bot_check(text):
             raise BotCheckError(_clean(text)) from exc
-        raise SourceError(_clean(text)) from exc
-    except yt_dlp.utils.DownloadError as exc:
-        text = str(exc)
-        if is_bot_check(text):
-            raise BotCheckError(_clean(text)) from exc
+        if is_stall(text):
+            raise StalledError(_clean(text)) from exc
         raise SourceError(_clean(text)) from exc
     except Exception as exc:  # yt-dlp raises many internal types; never let one escape raw
         raise SourceError(f"{type(exc).__name__}: {_clean(str(exc))}") from exc

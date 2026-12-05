@@ -8,6 +8,7 @@ without a gap (YouTube links also need a few seconds before they work).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import logging
 import time
@@ -25,9 +26,9 @@ from gamebot.music.warp import start_tunnel, stop_tunnel, tunnel_status
 from gamebot.music.worker import ExtractWorker, get_worker, set_worker, supported as worker_supported
 from gamebot.music.ytdl import BACKGROUND, BotCheckError, deno_path
 from gamebot.music.card import CARD_FILENAME, make_banner, shaping_available
-from gamebot.music.diag import TailBuffer, note, recent
+from gamebot.music.diag import TailBuffer, note, recent, recent_songs, scrub, song
 from gamebot.music.views import banner_text, finished_card, player_card, queue_pages
-from gamebot.music.voice import TrackedVoiceClient, VoiceLog, cpu_stats, voice_diagnostics, without_ids
+from gamebot.music.voice import SendTiming, TrackedVoiceClient, VoiceLog, cpu_stats, voice_diagnostics, without_ids
 
 if TYPE_CHECKING:
     from discord.ext import commands
@@ -42,6 +43,10 @@ MAX_FAILURES_IN_A_ROW = 5
 # Audio that stops this long before the song's end was cut off (not finished): continue it.
 RESUME_MARGIN_SECONDS = 10
 MAX_RESUMES = 3  # per song, so a stream that keeps dying can't loop forever
+# A Spotify playlist song's own cover is looked up alongside its audio, and never waited on longer than this.
+ARTWORK_WAIT_SECONDS = 5
+# discord.py reconnects a dropped voice connection by itself; a song found meanwhile waits this long for it.
+VOICE_RECONNECT_SECONDS = 20
 ALONE_SECONDS = 120
 NOTICE_SECONDS = 30
 NO_MENTIONS = discord.AllowedMentions.none()
@@ -140,6 +145,7 @@ class GuildPlayer:
             has_song=self.queue.current is not None,
             elapsed_seconds=round(self.elapsed),
             audio_from=self.stream.via if self.stream else None,
+            audio_app=self.stream.client if self.stream else None,
             audio_note=without_ids(self.stream.note) if self.stream else None,
             opus_passthrough=self.stream.is_opus if self.stream else None,
             queued=len(self.queue.upcoming),
@@ -244,8 +250,9 @@ class GuildPlayer:
                     break
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
             log.exception("Music player crashed in guild %s", self.guild.id)
+            note("player crashed", f"{type(exc).__name__}: {exc}")
             reason = "The player hit an error and stopped."
         if not self.closed:
             asyncio.create_task(self.manager.stop(self.guild.id, reason))
@@ -253,7 +260,7 @@ class GuildPlayer:
     async def _play(self, track: Track, *, retry: bool = True, start_at: float = 0.0, resumes: int = 0) -> None:
         """Play a song. `start_at` continues a song whose audio cut out partway (with a fresh link)."""
         self._done.clear()
-        await self._ensure_artwork(track)
+        began = time.monotonic()
         self.loading = True
         if retry:
             await self._post_panel()  # the song's card appears at once, marked as starting
@@ -263,13 +270,22 @@ class GuildPlayer:
         finally:
             self.loading = False
         loader, self._loader = self._loader, None
+        waited = round(time.monotonic() - began, 1)  # long waits here are what "stuck on Starting" looks like
         if loader.cancelled() or self.closed:
-            return  # skipped or stopped while loading
+            if not self.closed:
+                song("skipped while loading", waited_s=waited)
+            return
         if loader.exception() is not None:
+            song("lookup failed", waited_s=waited)
             await self._failed(track, loader.exception())
             return
         stream: Stream = loader.result()
-        if self.voice is None or not self.voice.is_connected():
+        if not await self._voice_back():
+            if not self.closed:
+                # Every later song would be dropped the same way: stop and say so instead.
+                self._failures = MAX_FAILURES_IN_A_ROW
+                self._stop_reason = "Stopped: the voice connection was lost. Start the music again with `/play`."
+                note("voice lost", f"not back after {VOICE_RECONNECT_SECONDS}s")
             return
 
         self.stream = stream
@@ -282,8 +298,10 @@ class GuildPlayer:
                 stream.url, executable=ffmpeg_path(), stderr=ffmpeg_errors, **ffmpeg_options(stream, start=start_at)
             )
         except (discord.ClientException, SourceError, OSError) as exc:
+            song("ffmpeg did not start", waited_s=waited)
             await self._failed(track, exc)
             return
+        process = getattr(source, "_process", None)  # discord.py drops it on cleanup; its exit code tells why audio ended
 
         loop = asyncio.get_running_loop()
         playback_error: list[str] = []
@@ -296,11 +314,13 @@ class GuildPlayer:
 
         if self.voice.is_playing() or self.voice.is_paused():
             self.voice.stop()
+        unencrypted_before = getattr(self.voice, "frames_without_e2ee", 0)
         self._started, self._paused_total, self._paused_at = time.monotonic() - start_at, 0.0, None
         try:
             self.voice.play(source, after=after)
         except discord.ClientException as exc:  # disconnected in the meantime
             source.cleanup()
+            song("could not play", waited_s=waited)
             await self._failed(track, exc)
             return
         await self._update_panel()
@@ -313,12 +333,26 @@ class GuildPlayer:
             position = self.elapsed  # seconds into the song
             self._started = 0.0
 
-        if self._skip or self.closed:
-            self._failures = 0
-            return
         reason = ffmpeg_errors.last_line() or (playback_error[0][:200] if playback_error else "")
         total = stream.duration or track.duration
+        report = {
+            "waited_s": waited,
+            "played_s": round(position - start_at),
+            "length_s": round(total) if total else None,
+            "from_s": round(start_at) if start_at else None,
+            "app": stream.client,
+            "opus": stream.is_opus,
+            "ffmpeg_exit": getattr(process, "returncode", None),
+            "error": scrub(reason) or None,
+            **self._send_report(unencrypted_before),
+        }
+        if self._skip or self.closed:
+            if not self.closed:
+                song("skipped", **report)
+            self._failures = 0
+            return
         if position - start_at < FAILED_START_SECONDS and (total or 60) > 10:
+            song("did not start", **report)
             if retry:
                 log.info("Audio for %r stopped at once (%s); retrying with a fresh link", track.label, reason or "no error text")
                 await self._play(track, retry=False, start_at=start_at, resumes=resumes)
@@ -330,10 +364,38 @@ class GuildPlayer:
             # FFmpeg reconnects through the shared WARP address). Continue from here with a fresh link.
             note("stream cut", f"{reason or 'the stream ended early'} at {int(position)}s of {int(total)}s")
             if resumes < MAX_RESUMES:
+                song("cut short, resuming", **report)
                 log.info("Audio for %r cut out at %ds (%s); resuming with a fresh link", track.label, position, reason)
                 await self._play(track, retry=False, start_at=position, resumes=resumes + 1)
                 return
+            song("cut short", **report)
+        else:
+            song("finished", **report)
         self._failures = 0
+
+    def _send_report(self, unencrypted_before: Any) -> dict[str, Any]:
+        """How evenly this song's audio went out, and how much of it listeners' apps had to drop."""
+        report: dict[str, Any] = {}
+        timing = getattr(self.voice, "timing", None)
+        if isinstance(timing, SendTiming):
+            report.update(gaps_over_200ms=timing.huge_gaps, max_gap_ms=round(timing.max_gap_ms))
+        unencrypted = getattr(self.voice, "frames_without_e2ee", None)
+        if isinstance(unencrypted, int) and isinstance(unencrypted_before, int):
+            report["unencrypted_frames"] = unencrypted - unencrypted_before
+        return report
+
+    async def _voice_back(self) -> bool:
+        """Whether the voice connection is up, giving discord.py a moment to reconnect a dropped one.
+
+        Before, a song whose audio was found while the connection was down was dropped without a word, and
+        so was each following song until the connection came back.
+        """
+        deadline = time.monotonic() + VOICE_RECONNECT_SECONDS
+        while self.voice is not None and not self.voice.is_connected():
+            if self.closed or time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.5)
+        return self.voice is not None and not self.closed
 
     async def _failed(self, track: Track, exc: BaseException | None) -> None:
         if isinstance(exc, BotCheckError):
@@ -366,12 +428,20 @@ class GuildPlayer:
     # ------------------------------------------------------------ finding audio
 
     async def _ensure_artwork(self, track: Track) -> None:
+        """A Spotify playlist song's own cover (the playlist lists none), from Spotify's oEmbed.
+
+        Never waited on for long: the shared HTTP client retries a slow or rate-limited Spotify for
+        minutes, and this used to run before the song's card and audio lookup, holding up both.
+        """
         if not track.artwork and track.source == "Spotify" and track.url:
-            track.artwork = await spotify_track_artwork(self.manager.http, track.url)
+            with contextlib.suppress(asyncio.TimeoutError):
+                track.artwork = await asyncio.wait_for(
+                    spotify_track_artwork(self.manager.http, track.url), ARTWORK_WAIT_SECONDS
+                )
 
     async def _fetch(self, track: Track) -> tuple[Stream, float]:
-        await self._ensure_artwork(track)
-        stream = await find_stream(track)
+        # The cover is looked up alongside the audio; only the banner, drawn below, needs it.
+        stream, _ = await asyncio.gather(find_stream(track), self._ensure_artwork(track))
         track.played_via = stream.via
         track.artwork = track.artwork or stream.artwork
         await self._prepare_banner(track)
@@ -546,6 +616,7 @@ class MusicManager:
             "sessions": [player.diagnostics() for player in self.players.values()],
             "voice_log": list(self.voice_log.lines),
             "recent_problems": recent(),
+            "recent_songs": recent_songs(),
             "cpu": cpu_stats(),
             "helper": get_worker().health() if get_worker() else {"running": False},
             "card": {"hindi_text_shaping": shaping_available()},

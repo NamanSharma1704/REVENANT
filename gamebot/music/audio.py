@@ -13,6 +13,11 @@ warp.py). Before a song plays, its audio link is tried once: YouTube
 sometimes hands out links that refuse playback for one app type, so other
 YouTube apps (iOS, TV, mobile web) are tried in turn. If YouTube refuses the
 server outright, it is left alone for a few minutes and the player says so.
+
+A request that stalls or drops (a network hiccup, not a refusal) is asked once
+more after checking the tunnel, which is restarted if traffic no longer gets
+through it. A second stall ends the lookup with a clear message: every other
+app or search would wait just as long.
 """
 
 from __future__ import annotations
@@ -34,12 +39,13 @@ import aiohttp
 from gamebot.http import SourceError
 from gamebot.music.diag import note
 from gamebot.music.models import Stream, Track
-from gamebot.music.warp import FAMILIES, current_exit, switch_exit, youtube_proxy
-from gamebot.music.ytdl import BotCheckError, is_youtube, ytdl_extract
+from gamebot.music.warp import FAMILIES, current_exit, recheck_tunnel, switch_exit, youtube_proxy
+from gamebot.music.ytdl import BotCheckError, StalledError, is_stall, is_youtube, ytdl_extract
 
 log = logging.getLogger(__name__)
 
-__all__ = ["find_stream", "ffmpeg_options", "ffmpeg_path", "is_youtube", "wait_until_ready", "check_playback"]
+__all__ = ["find_stream", "ffmpeg_options", "ffmpeg_path", "is_youtube", "wait_until_ready", "check_playback",
+           "youtube_lookup", "NoAnswer"]
 
 # YouTube apps yt-dlp poses as, tried in order until one gives a link YouTube lets us play.
 # visionos first: it gives the best Opus stream (format 251, passed to Discord untouched) without
@@ -229,6 +235,24 @@ def _is_refusal(exc: Exception) -> bool:
     return "403" in text or "Forbidden" in text or "429" in text
 
 
+def _is_transient(exc: Exception) -> bool:
+    """A stall, a dropped connection or a YouTube server error: the network, not the song or the app."""
+    return isinstance(exc, StalledError) or is_stall(str(exc))
+
+
+class NoAnswer(SourceError):
+    """YouTube stalled again after the tunnel was checked: give up on this lookup instead of trying every
+    other app and search, which would each wait just as long."""
+
+
+NO_ANSWER = "YouTube didn't answer in time"
+
+
+async def _after_stall(what: str, exc: Exception) -> None:
+    note("stalled", f"{what}: {exc}")
+    await recheck_tunnel(f"{what} stalled")
+
+
 class _ServerRefused(Exception):
     """Every YouTube app got "confirm you're not a bot" through the current address."""
 
@@ -260,21 +284,33 @@ async def youtube_audio(url: str) -> Stream:
 async def _youtube_audio_via(url: str, proxy: str | None) -> Stream:
     bot_error: BotCheckError | None = None
     refused_links = 0
+    stalled = False
     for clients in APP_ORDER:
         app = "+".join(clients) if clients else "default"
-        try:
-            info = await ytdl_extract(url, audio=True, clients=clients, proxy=proxy)
-        except BotCheckError as exc:
-            bot_error = bot_error or exc
+        info = None
+        for _attempt in range(2):
+            try:
+                info = await ytdl_extract(url, audio=True, clients=clients, proxy=proxy)
+            except BotCheckError as exc:
+                bot_error = bot_error or exc
+            except SourceError as exc:
+                if _is_transient(exc):
+                    if stalled:  # once per song: a second stall is the network, and every app would wait for it
+                        raise NoAnswer(NO_ANSWER) from exc  # the details are in the "stalled" note
+                    stalled = True
+                    await _after_stall(app, exc)
+                    continue  # the same app once more
+                if clients is None and not _is_refusal(exc):
+                    raise  # removed, private, region-locked...: other apps won't change that
+                if _is_refusal(exc):
+                    note("lookup retried", f"{app}: {exc}")
+                # e.g. "made for kids" videos (visionos can't play them), or a 403: the next app
+            break
+        if info is None:
             continue
-        except SourceError as exc:
-            if clients is None and not _is_refusal(exc):
-                raise  # removed, private, region-locked...: other apps won't change that
-            if _is_refusal(exc):
-                note("lookup retried", f"{app}: {exc}")
-            continue  # e.g. "made for kids" videos (visionos can't play them), or a 403
         stream = stream_from_info(info, "YouTube")
         stream.proxy = proxy
+        stream.client = app
         await wait_until_ready(stream)
         if await link_works(stream):
             YOUTUBE.served_by[app] = YOUTUBE.served_by.get(app, 0) + 1
@@ -289,10 +325,17 @@ async def _youtube_audio_via(url: str, proxy: str | None) -> Stream:
     raise SourceError("YouTube refused to stream this song")
 
 
-async def _youtube_search(query_url: str, **kwargs: Any) -> dict[str, Any]:
+async def youtube_lookup(query_url: str, *, retry_stall: bool = True, **kwargs: Any) -> dict[str, Any]:
+    """A YouTube search, or a video or playlist page, read without its audio (flat).
+
+    A bot check moves the tunnel to its other exit (and pauses YouTube when every exit refuses). A 403
+    or a stall is asked once more; before that, a stall has the tunnel checked (and restarted if dead).
+    `retry_stall=False` gives up after the check instead, for callers with another search to fall back on.
+    """
     if YOUTUBE.blocked:
         raise BotCheckError(REFUSED)
-    for attempt in range(len(FAMILIES) + 1):
+    retried = False
+    for _ in range(len(FAMILIES) + 2):
         exit_used = current_exit()
         try:
             return await ytdl_extract(query_url, flat=True, **kwargs)
@@ -302,11 +345,16 @@ async def _youtube_search(query_url: str, **kwargs: Any) -> dict[str, Any]:
             YOUTUBE.block(exc)
             raise BotCheckError(REFUSED) from exc
         except SourceError as exc:
-            if attempt == 0 and (_is_refusal(exc) or "timed out" in str(exc).lower()):
+            if _is_transient(exc):
+                await _after_stall("search", exc)
+                if retried or not retry_stall:
+                    raise NoAnswer(NO_ANSWER) from exc  # the details are in the "stalled" note
+            elif _is_refusal(exc) and not retried:
                 note("lookup retried", f"search: {exc}")
-                await asyncio.sleep(2)  # a refused or stalled search usually works on a second try
-                continue
-            raise
+                await asyncio.sleep(2)  # a refused search usually works on a second try
+            else:
+                raise
+            retried = True
     raise BotCheckError(REFUSED)
 
 
@@ -314,7 +362,8 @@ async def youtube_music_pick(track: Track) -> str | None:
     """The song's page in YouTube Music's catalogue of official recordings, if a title matches."""
     url = f"https://music.youtube.com/search?q={quote_plus(track.search_query)}#songs"
     try:
-        found = await _youtube_search(url, limit=5)
+        # A stall here goes straight to the normal search (www.youtube.com) instead of asking again.
+        found = await youtube_lookup(url, retry_stall=False, limit=5)
     except BotCheckError:
         raise
     except SourceError as exc:
@@ -328,7 +377,7 @@ async def youtube_music_pick(track: Track) -> str | None:
 
 async def youtube_search_pick(track: Track) -> str | None:
     """The best normal YouTube search result for the song, by title words and length."""
-    found = await _youtube_search(f"ytsearch5:{track.search_query}")
+    found = await youtube_lookup(f"ytsearch5:{track.search_query}")
     candidates = [e for e in found.get("entries") or [] if e and (e.get("url") or e.get("webpage_url"))]
     if not candidates:
         return None
@@ -355,8 +404,8 @@ async def find_stream(track: Track) -> Stream:
     if url:
         try:
             stream = await youtube_audio(url)
-        except BotCheckError:
-            raise
+        except (BotCheckError, NoAnswer):
+            raise  # the server or the network, not this version: a normal search would fail the same way
         except SourceError as exc:  # e.g. this song version is unavailable from here: try the normal uploads
             log.info("YouTube Music's match for %r can't be played (%s); searching YouTube", track.label, exc)
         else:

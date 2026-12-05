@@ -17,7 +17,8 @@ the bot:
    from the same address (YouTube binds each audio link to the address that
    asked for it),
 3. runs wireproxy as a private HTTP proxy on 127.0.0.1 and restarts it if it
-   stops.
+   stops, or if a stalled YouTube request shows that traffic no longer gets
+   through it (see WarpTunnel.recheck).
 
 Only yt-dlp's YouTube requests and FFmpeg's YouTube audio use the proxy (see
 ytdl.py and audio.py). Discord, the game feeds and Spotify/Apple lookups stay
@@ -54,6 +55,10 @@ FAMILIES = ("ipv6", "ipv4")
 LABELS = {"ipv6": "IPv6", "ipv4": "IPv4"}
 # After YouTube refuses an exit, don't switch back to it for this long.
 SKIP_REFUSED_EXIT_SECONDS = 30 * 60
+# When a YouTube request stalls, the tunnel is checked (Cloudflare's trace page through it) at most this
+# often, and restarted only if the check fails: wireproxy can keep running after traffic stops getting through.
+RECHECK_INTERVAL_SECONDS = 60
+RECHECK_TIMEOUT_SECONDS = 8
 
 _LONG_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{28,}")
 _UUID = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
@@ -154,6 +159,9 @@ class WarpTunnel:
         self.colo: str | None = None
         self.restarts = 0
         self.switches = 0
+        self.rechecks = 0  # stalled YouTube requests that made us check the tunnel
+        self.repairs = 0  # checks that found it dead, so it was restarted
+        self._last_recheck: float | None = None
         self.up_since: float | None = None
         self._running = asyncio.Event()  # set while the proxy works
         self._switch_lock = asyncio.Lock()
@@ -220,6 +228,45 @@ class WarpTunnel:
                 self._proc.terminate()
         return await self.wait_settled() is not None
 
+    async def recheck(self, reason: str) -> bool:
+        """A YouTube request through the tunnel stalled. True if the tunnel carries traffic, now or after a restart.
+
+        Cloudflare's trace page, fetched through the proxy, tells a dead tunnel from a slow YouTube. Only a
+        dead tunnel is restarted (on the same exit). Checked at most once a minute; requests that stall at
+        the same time share one check.
+        """
+        if self._task is None or self._task.done():
+            return False
+        async with self._switch_lock:
+            if self.proxy is not None:  # (when None, it is already restarting: just wait for it below)
+                now = time.monotonic()
+                if self._last_recheck is not None and now - self._last_recheck < RECHECK_INTERVAL_SECONDS:
+                    return True
+                self._last_recheck = now
+                self.rechecks += 1
+                if await self._carries_traffic():
+                    return True
+                log.warning("WARP tunnel stopped carrying traffic (%s); restarting it", reason)
+                self.repairs += 1
+                self._restart_requested = True
+                self.state, self.proxy = "restarting", None
+                self._running.clear()
+                if self._proc is not None and self._proc.returncode is None:
+                    self._proc.terminate()
+        return await self.wait_settled() is not None
+
+    async def _carries_traffic(self) -> bool:
+        proxy = self.proxy
+        if proxy is None:
+            return False
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=RECHECK_TIMEOUT_SECONDS)) as session:
+                async with session.get(TRACE_URL, proxy=proxy) as resp:
+                    trace = parse_trace(await resp.text())
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return False
+        return trace.get("warp") in ("on", "plus")
+
     def status(self) -> dict[str, Any]:
         now = time.monotonic()
         return {
@@ -232,6 +279,8 @@ class WarpTunnel:
             },
             "switches": self.switches,
             "restarts": self.restarts,
+            "stall_checks": self.rechecks,
+            "stall_repairs": self.repairs,
             "error": self.error,
         }
 
@@ -373,6 +422,11 @@ async def switch_exit(from_family: str | None, reason: str) -> bool:
     if TUNNEL is None or from_family is None:
         return False
     return await TUNNEL.switch_family(from_family, reason)
+
+
+async def recheck_tunnel(reason: str) -> bool:
+    """A YouTube request stalled: see WarpTunnel.recheck. False when there is no tunnel (requests go direct)."""
+    return await TUNNEL.recheck(reason) if TUNNEL is not None else False
 
 
 def tunnel_status() -> dict[str, Any]:
