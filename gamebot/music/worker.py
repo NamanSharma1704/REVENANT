@@ -14,8 +14,10 @@ limit, so the host never has to freeze the audio. The helper runs at full
 speed when nothing is playing. Pausing needs POSIX signals, so on Windows
 (local development) background work simply stays in the bot.
 
-With no music anywhere for a while, the process is parked (stopped) to give
-its memory back, and started again when someone uses /play (see park).
+The helper also runs at the lowest CPU priority, so within its slices the
+bot's audio thread always goes first. When memory is tight and no music has
+played anywhere for a while, its process is parked (stopped) to give its
+memory back, and started again by the next /play (see park).
 """
 
 from __future__ import annotations
@@ -39,6 +41,20 @@ log = logging.getLogger(__name__)
 RUN_SECONDS = 0.006
 PERIOD_SECONDS = 0.1
 REQUEST_TIMEOUT_SECONDS = 240
+# The helper's CPU priority (nice, 0 normal to 19 lowest), inherited by yt-dlp's JavaScript runtime. Within
+# its slices it then always yields to the bot's audio thread, which needs the CPU for a moment every 20 ms.
+NICENESS = 19
+
+
+def lower_priority(pid: int) -> bool:
+    """Give a process the lowest CPU priority (POSIX; lowering is allowed without root). False where it can't."""
+    if not hasattr(os, "setpriority"):
+        return False
+    try:
+        os.setpriority(os.PRIO_PROCESS, pid, NICENESS)
+    except OSError:
+        return False
+    return True
 
 
 class WorkerError(Exception):
@@ -79,6 +95,7 @@ class ExtractWorker:
                 limit=16 * 1024 * 1024,  # one reply line can hold a 100-song playlist
                 start_new_session=True,  # its own process group, so pausing also covers yt-dlp's JS runtime
             )
+            lower_priority(self._proc.pid)  # before it gets far into loading yt-dlp
             self._reader = asyncio.create_task(self._read_replies(self._proc), name="extract-worker-reader")
             if self._pacer is None and supported():
                 self._pacer = threading.Thread(target=self._pace, name="extract-worker-pacer", daemon=True)

@@ -79,9 +79,14 @@ LOADING_CHECK_SECONDS = 5
 # Right after joining, Discord's voice encryption (DAVE) may still be setting up; listeners' apps drop
 # frames sent before it is ready, cutting a song's first moments. Wait this long for it at most.
 ENCRYPTION_WAIT_SECONDS = 1.5
-# With no player in any server for this long, the helper process is stopped to give back its memory
-# (Python with yt-dlp loaded); creating a player starts it again while the first song is looked up.
+# The helper process (Python with yt-dlp loaded) is started this long after a restart, while nothing plays
+# yet. Loading it is the heaviest thing it does: started by the first /play instead, it overlapped that
+# first song on 5 Dec, which stuttered (166 gaps over 60 ms) while the next song, helper loaded, had 3.
+HELPER_WARM_AFTER_SECONDS = 60
+# It is stopped after this long without any player, but only when memory is tight (over this share of
+# the limit): otherwise every listening session would start with that heavy load beside its first song.
 HELPER_IDLE_SECONDS = 10 * 60
+HELPER_PARK_ABOVE = 0.7
 # When the restart's busy minutes are over: its long-lived objects are then frozen out of the garbage
 # collector's way (see MusicManager.start_gc_settle).
 GC_SETTLE_SECONDS = 120
@@ -673,27 +678,41 @@ class MusicManager:
         self.last_problem: str | None = None
         self._self_test_task: asyncio.Task | None = None
         self._helper_watch: asyncio.Task | None = None
+        self._helper_warm: asyncio.Task | None = None
         self._gc_task: asyncio.Task | None = None
         self.gc_pauses = watch_gc()
 
-    def start_worker(self) -> None:
+    def start_worker(self, warm_after: float = HELPER_WARM_AFTER_SECONDS) -> None:
         """Set up the helper for background yt-dlp work (Linux/macOS; on Windows it stays in the bot).
 
-        Its process isn't started here: the first minutes after a restart are the busiest for the 0.15
-        CPU (the tunnel, the feed syncs, the self-test), and loading yt-dlp there too slowed the tunnel's
-        start on 5 Dec. The first player starts it (_wake_helper), while its first song is looked up.
+        Its process starts `warm_after` seconds later, once the restart's first rush (connecting,
+        the tunnel, the feed syncs) is over and before anyone is likely to listen; a /play before
+        then starts it at once (_wake_helper).
         """
         if not worker_supported() or get_worker() is not None:
             return
         set_worker(ExtractWorker(self._audio_playing))
+
+        async def warm_up() -> None:
+            await asyncio.sleep(warm_after)
+            self._wake_helper()
+
+        self._helper_warm = asyncio.create_task(warm_up(), name="extract-worker-warm-up")
         self._helper_watch = asyncio.create_task(self._park_idle_helper(), name="extract-worker-idle")
+
+    @staticmethod
+    def _memory_tight() -> bool:
+        container = memory_stats()
+        if not container or not container.get("limit_mb"):
+            return False  # unknown (local runs): keep it
+        return container["anon_mb"] >= HELPER_PARK_ABOVE * container["limit_mb"]
 
     async def _park_idle_helper(self) -> None:
         idle_since: float | None = None
         while True:
             await asyncio.sleep(HELPER_CHECK_SECONDS)
             worker = get_worker()
-            if worker is None or self.players or not worker.idle:
+            if worker is None or self.players or not worker.idle or not self._memory_tight():
                 idle_since = None
                 continue
             idle_since = idle_since or time.monotonic()
@@ -702,7 +721,7 @@ class MusicManager:
                 idle_since = None
 
     def _wake_helper(self) -> None:
-        """Start a parked helper now, while the first song is looked up (nothing plays, so it isn't rationed)."""
+        """Start the helper's process now if it isn't running (after boot, or a /play while parked or not yet up)."""
         worker = get_worker()
         if worker is not None and worker.pid is None:
 
@@ -827,7 +846,7 @@ class MusicManager:
         return True
 
     async def close_all(self, message: str) -> None:
-        for task in (self._self_test_task, self._helper_watch, self._gc_task):
+        for task in (self._self_test_task, self._helper_watch, self._helper_warm, self._gc_task):
             if task and not task.done():
                 task.cancel()
         for guild_id in list(self.players):

@@ -866,13 +866,15 @@ class FakeHelper:
         return {"running": self.pid is not None}
 
 
-async def test_the_helper_is_parked_only_when_no_server_has_music(fake_audio, monkeypatch):
+async def test_the_helper_is_parked_only_when_memory_is_tight_and_no_server_has_music(fake_audio, monkeypatch):
     from gamebot.music import worker as worker_mod
 
+    memory = {"limit_mb": 512, "anon_mb": 214}  # 5 Dec, while re-encoding: plenty left
     helper = FakeHelper()
     monkeypatch.setattr(worker_mod, "_WORKER", helper)
     monkeypatch.setattr(player_mod, "HELPER_CHECK_SECONDS", 0.02)
     monkeypatch.setattr(player_mod, "HELPER_IDLE_SECONDS", 0.05)
+    monkeypatch.setattr(player_mod, "memory_stats", lambda: dict(memory))
     voice = FakeVoice()
     manager, player = _player(voice)  # a server with a player: keep the helper
     watch = asyncio.create_task(manager._park_idle_helper())
@@ -880,6 +882,9 @@ async def test_the_helper_is_parked_only_when_no_server_has_music(fake_audio, mo
         await asyncio.sleep(0.2)
         assert helper.parked == 0
         await manager.stop(1, None)
+        await asyncio.sleep(0.2)
+        assert helper.parked == 0  # no music, but memory is fine: stay loaded for the next session
+        memory["anon_mb"] = 400  # tight
         await _until(lambda: helper.parked == 1, timeout=1)
         guild = SimpleNamespace(id=2, voice_client=None, me=SimpleNamespace(id=99), get_member=lambda uid: None)
         manager.get_or_create(guild)  # someone used /play: wake it while the song is looked up
@@ -984,7 +989,7 @@ async def test_self_test_steps_aside_when_music_is_already_in_use(fake_audio, mo
     assert ran == [True]
 
 
-async def test_helper_process_waits_for_the_first_player_instead_of_the_boot(fake_audio, monkeypatch):
+def _helper_manager(monkeypatch):
     from gamebot.music import worker as worker_mod
 
     helper = FakeHelper()
@@ -992,17 +997,32 @@ async def test_helper_process_waits_for_the_first_player_instead_of_the_boot(fak
     monkeypatch.setattr(worker_mod, "_WORKER", None)
     monkeypatch.setattr(player_mod, "worker_supported", lambda: True)
     monkeypatch.setattr(player_mod, "ExtractWorker", lambda audio_playing: helper)
-    manager = MusicManager(bot=SimpleNamespace(), http=SimpleNamespace())
-    manager.start_worker()
+    return MusicManager(bot=SimpleNamespace(), http=SimpleNamespace()), helper
+
+
+async def test_helper_loads_a_minute_after_boot_while_nothing_plays(fake_audio, monkeypatch):
+    """Loading yt-dlp beside a playing song made it stutter on 5 Dec; after the boot rush, nobody listens yet."""
+    manager, helper = _helper_manager(monkeypatch)
+    manager.start_worker(warm_after=0.1)
     try:
-        await asyncio.sleep(0.05)
-        assert worker_mod._WORKER is helper and helper.pinged == 0  # nothing loaded at boot
+        await asyncio.sleep(0.02)
+        assert helper.pinged == 0  # not in the restart's first rush
+        await _until(lambda: helper.pinged == 1, timeout=1)
+    finally:
+        manager._helper_watch.cancel()
+
+
+async def test_a_play_before_then_starts_the_helper_at_once(fake_audio, monkeypatch):
+    manager, helper = _helper_manager(monkeypatch)
+    manager.start_worker()  # the usual minute
+    try:
         guild = SimpleNamespace(id=3, voice_client=None, me=SimpleNamespace(id=99), get_member=lambda uid: None)
         manager.get_or_create(guild)
         await _until(lambda: helper.pinged == 1, timeout=1)
         await manager.stop(3, None)
     finally:
         manager._helper_watch.cancel()
+        manager._helper_warm.cancel()
 
 
 # ------------------------------------------------------------------ no rushing after a stall

@@ -143,3 +143,21 @@ async def test_a_busy_helper_is_never_parked():
         helper._pending.clear()
     finally:
         await helper.stop()
+
+
+def test_helper_runs_at_the_lowest_cpu_priority(monkeypatch):
+    """So within its slices the bot's audio thread always gets the CPU first."""
+    import os
+
+    calls = []
+    monkeypatch.setattr(worker.os, "setpriority", lambda which, pid, value: calls.append((pid, value)), raising=False)
+    monkeypatch.setattr(worker.os, "PRIO_PROCESS", getattr(os, "PRIO_PROCESS", 0), raising=False)
+    assert worker.lower_priority(4321) is True and calls == [(4321, 19)]
+
+    def refused(which, pid, value):
+        raise PermissionError("not allowed")
+
+    monkeypatch.setattr(worker.os, "setpriority", refused)
+    assert worker.lower_priority(4321) is False
+    monkeypatch.delattr(worker.os, "setpriority")
+    assert worker.lower_priority(4321) is False  # Windows
