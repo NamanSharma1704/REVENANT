@@ -43,3 +43,20 @@ def test_chowns_data_then_drops_root_in_the_right_order(tmp_path, monkeypatch):
     # Root must be given up last: groups and gid first, uid at the very end.
     assert [c[0] for c in calls[-3:]] == ["setgroups", "setgid", "setuid"]
     assert os.environ["HOME"] == "/home/bot"
+
+
+def test_the_bot_is_kept_on_two_cpu_cores(monkeypatch):
+    """Spread over many cores, the 0.15 CPU allowance was claimed in 5 ms pieces and ran out at 4 to 6% use."""
+    from gamebot import container
+
+    chosen = []
+    monkeypatch.setattr(container.os, "sched_getaffinity", lambda pid: set(range(16)), raising=False)
+    monkeypatch.setattr(container.os, "sched_setaffinity", lambda pid, cpus: chosen.append(set(cpus)), raising=False)
+    cores = container.keep_to_cores()
+    assert len(cores) == 2 and chosen == [set(cores)] and set(cores) <= set(range(16))
+
+    chosen.clear()
+    monkeypatch.setattr(container.os, "sched_getaffinity", lambda pid: {0, 1}, raising=False)
+    assert container.keep_to_cores() == [0, 1] and chosen == []  # already that few: left alone
+    monkeypatch.delattr(container.os, "sched_setaffinity")
+    assert container.keep_to_cores() is None  # Windows and macOS

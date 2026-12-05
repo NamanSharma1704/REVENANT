@@ -27,7 +27,6 @@ from gamebot.music.audio import (
     ffmpeg_path,
     NoAnswer,
     find_stream,
-    preroll,
     wait_until_ready,
     widen_pipe,
 )
@@ -55,6 +54,7 @@ from gamebot.music.voice import (
     VoiceLog,
     cpu_stats,
     memory_stats,
+    process_cpu_ms,
     process_memory_mb,
     voice_diagnostics,
     without_ids,
@@ -132,6 +132,7 @@ class GuildPlayer:
         self._paused_at: float | None = None
         self._paused_total = 0.0
         self._prefetch: dict[int, asyncio.Task] = {}
+        self._banner_tasks: set[asyncio.Task] = set()
         self._loader: asyncio.Task | None = None
         self._ticker: asyncio.Task | None = None
         self._alone_timer: asyncio.Task | None = None
@@ -265,7 +266,8 @@ class GuildPlayer:
             return
         self.closed = True
         current = asyncio.current_task()  # e.g. the "everyone left" timer that is closing us: never cancel it
-        for task in (self._task, self._loader, self._ticker, self._alone_timer, *self._prefetch.values()):
+        for task in (self._task, self._loader, self._ticker, self._alone_timer, *self._prefetch.values(),
+                     *self._banner_tasks):
             if task and task is not current and not task.done():
                 task.cancel()
         self._prefetch.clear()
@@ -318,11 +320,13 @@ class GuildPlayer:
         self.loading = True
         # Already prepared (prefetched): only the link's short wait is left. Otherwise it is looked up first.
         self.loading_text = LOADING_STARTING if retry and self._prepared(track) else LOADING_FINDING
+        # The lookup starts first and the card is posted while it runs: Discord's answer to the card
+        # (a request or two) no longer comes before the song's audio is even looked for.
+        self._loader = asyncio.create_task(self._stream_for(track, fresh=not retry))
         if retry:
             await self._post_panel()  # the song's card appears at once, marked as loading
         else:
             await self._update_panel()  # a retry or a resume: the card says the audio is being found again
-        self._loader = asyncio.create_task(self._stream_for(track, fresh=not retry))
         try:
             while not self._loader.done():
                 await asyncio.wait({self._loader}, timeout=LOADING_CHECK_SECONDS)
@@ -374,7 +378,11 @@ class GuildPlayer:
         loop = asyncio.get_running_loop()
         playback_error: list[str] = []
 
+        ffmpeg_cpu: list[int | None] = []
+
         def after(error: Exception | None) -> None:
+            # discord.py calls this before it stops FFmpeg, so FFmpeg's CPU time can still be read.
+            ffmpeg_cpu.append(process_cpu_ms(getattr(process, "pid", None)))
             if error:
                 playback_error.append(str(error))
                 log.warning("Playback error in guild %s: %s", self.guild.id, error)
@@ -383,12 +391,11 @@ class GuildPlayer:
         if self.voice.is_playing() or self.voice.is_paused():
             self.voice.stop()
         try:
-            prerolled = await preroll(source)  # FFmpeg's start-up burst done before the first packet
             await self._encryption_ready()
         except asyncio.CancelledError:  # stopped meanwhile
             source.cleanup()
             raise
-        if self._skip or self.closed:  # skipped while the audio was being readied
+        if self._skip or self.closed:  # skipped while voice encryption was getting ready
             source.cleanup()
             if not self.closed:
                 song("skipped while loading", waited_s=waited)
@@ -419,7 +426,6 @@ class GuildPlayer:
         total = stream.duration or track.duration
         report = {
             "waited_s": waited,
-            "preroll_s": prerolled,
             "played_s": round(position - start_at),
             "length_s": round(total) if total else None,
             "from_s": round(start_at) if start_at else None,
@@ -427,7 +433,7 @@ class GuildPlayer:
             "opus": stream.is_opus,
             "ffmpeg_exit": getattr(process, "returncode", None),
             "error": scrub(reason) or None,
-            **self._since(before),
+            **self._since(before, ffmpeg_ms=ffmpeg_cpu[0] if ffmpeg_cpu else None),
         }
         if self._skip or self.closed:
             if not self.closed:
@@ -463,9 +469,19 @@ class GuildPlayer:
             "unencrypted": getattr(self.voice, "frames_without_e2ee", None),
             "cpu": cpu_stats(),
             "bot_runs": RUNS["bot"],
+            "processes": self._process_cpu(),
         }
 
-    def _since(self, before: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _process_cpu() -> dict[str, int | None]:
+        worker = get_worker()
+        return {
+            "bot": process_cpu_ms(os.getpid()),
+            "helper": process_cpu_ms(worker.pid, children=True) if worker else None,
+            "wireproxy": process_cpu_ms(tunnel_pid()),
+        }
+
+    def _since(self, before: dict[str, Any], *, ffmpeg_ms: int | None = None) -> dict[str, Any]:
         """For the song's /healthz entry: how evenly its audio went out, what listeners' apps had to drop,
         how hard the container's CPU was squeezed, and how many yt-dlp lookups ran inside the bot meanwhile
         (a /play during the song). Together they show whether a lookup in the bot makes the audio stutter.
@@ -484,8 +500,24 @@ class GuildPlayer:
             seconds = time.monotonic() - before["at"]
             if cpu_before.get("used_ms") is not None and cpu_after.get("used_ms") is not None and seconds > 0:
                 # The whole container's CPU while the song played, in % of one core (the free plan allows 15).
-                report["cpu_percent"] = round((cpu_after["used_ms"] - cpu_before["used_ms"]) / (seconds * 10), 1)
+                used = cpu_after["used_ms"] - cpu_before["used_ms"]
+                report["cpu_percent"] = round(used / (seconds * 10), 1)
+                report["cpu_ms"] = self._cpu_by_process(before["processes"], used, ffmpeg_ms)
         return report
+
+    def _cpu_by_process(self, before: dict[str, int | None], total: int, ffmpeg_ms: int | None) -> dict[str, int]:
+        """Who used the CPU during the song, in ms: the bot, the helper (with its JavaScript runtime),
+        wireproxy, FFmpeg, and "other" for the rest (finished processes such as a lookup's runtime)."""
+        after = self._process_cpu()
+        out: dict[str, int] = {}
+        for name, start in before.items():
+            end = after.get(name)
+            if start is not None and end is not None and end >= start:  # a restarted process starts over
+                out[name] = end - start
+        if ffmpeg_ms is not None:
+            out["ffmpeg"] = ffmpeg_ms
+        out["other"] = max(0, total - sum(out.values()))
+        return out
 
     async def _pause_before_retry(self) -> bool:
         """YouTube didn't answer: say so on the card and give it a moment. False if skipped or stopped meanwhile."""
@@ -577,8 +609,29 @@ class GuildPlayer:
         stream, _ = await asyncio.gather(find_stream(track), self._ensure_artwork(track))
         track.played_via = stream.via
         track.artwork = track.artwork or stream.artwork
-        await self._prepare_banner(track)
+        if BACKGROUND.get():
+            await self._prepare_banner(track)  # preparing the next song: the banner is part of the job
+        else:
+            self._banner_later(track)  # a song is waiting for this: it starts now, the banner follows
         return stream, time.monotonic()
+
+    def _banner_later(self, track: Track) -> None:
+        """Draw the banner after the song has started, in the rationed helper, and add it to the card.
+
+        Drawn before the song (downloading the artwork, then Pillow), it held every song that wasn't
+        prepared in advance back by a second or two; drawn in the bot beside the audio, it would stutter.
+        """
+
+        async def draw() -> None:
+            BACKGROUND.set(True)  # this task only
+            await self._prepare_banner(track)
+            if track.banner is not None and self.queue.current is track and not self.closed:
+                await self._update_panel()
+
+        task = asyncio.create_task(draw(), name=f"music-banner-{self.guild.id}")
+        task.add_done_callback(_ignore_result)
+        self._banner_tasks.add(task)
+        task.add_done_callback(self._banner_tasks.discard)
 
     async def _prepare_banner(self, track: Track) -> None:
         """Draw the song's banner once (in the rationed helper when this is the next song)."""

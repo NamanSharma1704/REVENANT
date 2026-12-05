@@ -193,4 +193,4 @@ async def test_a_new_helper_process_is_limited_before_it_loads_anything(monkeypa
     helper = worker.ExtractWorker(lambda: False)
     await helper.start()
     assert applied == [("nice", 4321), ("one core", 4321)]
-    assert worker.RUN_SECONDS <= 0.004
+    assert worker.RUN_SECONDS <= 0.006

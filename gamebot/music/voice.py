@@ -12,6 +12,7 @@ from __future__ import annotations
 import collections
 import logging
 import math
+import os
 import re
 import time
 from pathlib import Path
@@ -88,8 +89,10 @@ class TrackedVoiceClient(discord.VoiceClient):
     the clock forward instead turns a stall into a short pause.
     """
 
-    # Late by more than this (3 packets), the player resumes at normal pace instead of catching up.
-    CATCH_UP_LIMIT = 0.06
+    # Late by more than this (2 packets), the player resumes at normal pace instead of catching up. A burst
+    # fills the listener's buffer, which Discord drains by speeding the audio up, only about 100 ms per
+    # second, so even a few extra packets can be heard as a faster stretch.
+    CATCH_UP_LIMIT = 0.04
 
     def __init__(self, client: discord.Client, channel: discord.abc.Connectable) -> None:
         super().__init__(client, channel)
@@ -213,6 +216,7 @@ def cpu_stats() -> dict[str, Any] | None:
             limit = None if quota == "max" else round(int(quota) / int(period), 3)
             return {
                 "cpu_limit": limit,
+                "cores": sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
                 "periods": int(stat.get("nr_periods", 0)),
                 "throttled_periods": int(stat.get("nr_throttled", 0)),
                 "throttled_ms": int(stat.get("throttled_usec", 0)) // 1000,
@@ -288,6 +292,24 @@ def memory_stats(root: Path = Path("/sys/fs/cgroup")) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     return None
+
+
+def process_cpu_ms(pid: int | None, *, children: bool = False, proc: Path = Path("/proc")) -> int | None:
+    """CPU time a process has used so far, in ms (Linux; None elsewhere or when it is gone).
+
+    `children` adds what its finished child processes used (the helper's JavaScript runtime).
+    """
+    if not pid:
+        return None
+    try:
+        text = (proc / str(pid) / "stat").read_text(encoding="ascii", errors="replace")
+        fields = text[text.rindex(")") + 2:].split()  # after the command name, which may hold spaces
+        ticks = int(fields[11]) + int(fields[12])  # utime, stime
+        if children:
+            ticks += int(fields[13]) + int(fields[14])  # cutime, cstime
+        return ticks * 1000 // os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError, AttributeError):
+        return None
 
 
 def process_memory_mb(pid: int | None, proc: Path = Path("/proc")) -> int | None:

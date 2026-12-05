@@ -17,7 +17,7 @@ A slice only limits CPU if the helper can't run on several cores at once:
 on 5 Dec, while the helper worked during a song, the audio had a gap every
 100 ms, one per slice, likely yt-dlp's JavaScript runtime running several
 threads in each. So the helper is pinned to one CPU core (pin_to_one_cpu),
-which its children inherit, and slices are 4 ms. Pausing needs POSIX signals, so on Windows
+which its children inherit. Pausing needs POSIX signals, so on Windows
 (local development) background work simply stays in the bot.
 
 The helper also runs at the lowest CPU priority, so within its slices the
@@ -43,10 +43,11 @@ from typing import Any, Callable
 
 log = logging.getLogger(__name__)
 
-# 4 ms of every 100 ms for the helper. Pinned to one core, a slice can't use more CPU than its length, so
-# with about 2 ms for the audio and FFmpeg and a few ms of slack for a late stop it stays under the 15 ms
-# (0.15 CPU) quota. With 6 ms and no pinning each slice used the quota up, a ~90 ms gap in the audio.
-RUN_SECONDS = 0.004
+# 6 ms of every 100 ms for the helper. Pinned to one core, a slice can't use more CPU than its length,
+# and with the whole bot on two cores (container.keep_to_cores) the 15 ms (0.15 CPU) quota can't be
+# claimed in pieces by idle cores: 6 ms plus about 2 ms for the audio and FFmpeg, with slack for a late
+# stop, stays under it. (4 ms for a while on 5 Dec only made preparing the next song slower.)
+RUN_SECONDS = 0.006
 PERIOD_SECONDS = 0.1
 REQUEST_TIMEOUT_SECONDS = 240
 # The helper's CPU priority (nice, 0 normal to 19 lowest), inherited by yt-dlp's JavaScript runtime. Within

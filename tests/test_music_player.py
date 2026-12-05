@@ -1065,8 +1065,8 @@ def test_after_a_stall_the_audio_goes_on_at_normal_pace(monkeypatch):
 
 
 def test_small_delays_are_still_caught_up(monkeypatch):
-    sleeps, client = _run_player_clock(monkeypatch, hook=True, stall=0.04)  # 2 packets late: below the limit
-    assert client.timing.summary()["stalls_absorbed"] == 0 and sleeps[50] == 0
+    sleeps, client = _run_player_clock(monkeypatch, hook=True, stall=0.02)  # 1 packet late: below the limit
+    assert client.timing.summary()["stalls_absorbed"] == 0 and sleeps[50] < 1e-9  # caught up at once
 
 
 def test_discord_py_still_paces_audio_the_way_the_fix_expects():
@@ -1186,50 +1186,16 @@ async def test_skip_notices_are_silent(fake_audio):
     await manager.stop(1, None)
 
 
-# ------------------------------------------------------------------ a smooth song start
-
-async def test_preroll_waits_for_ffmpegs_head_start(monkeypatch):
-    from gamebot.music import audio as audio_mod
-
-    readings = iter([0, 8_000, 20_000, 40_000, 40_000])
-    monkeypatch.setattr(audio_mod, "buffered_bytes", lambda source: next(readings))
-    running = SimpleNamespace(_process=SimpleNamespace(poll=lambda: None))
-    waited = await audio_mod.preroll(running, seconds=2.0, limit=5)
-    assert waited is not None and next(readings) == 40_000  # stopped at the first reading over 32 KB
-
-    monkeypatch.setattr(audio_mod, "buffered_bytes", lambda source: 100)
-    assert await audio_mod.preroll(running, seconds=2.0, limit=0.1) >= 0.1  # never enough: plays anyway
-    ended = SimpleNamespace(_process=SimpleNamespace(poll=lambda: 0))  # a very short song, FFmpeg done
-    assert await audio_mod.preroll(ended, seconds=2.0, limit=5) < 0.1
-    monkeypatch.setattr(audio_mod, "buffered_bytes", lambda source: None)  # Windows: can't tell, no wait
-    assert await audio_mod.preroll(running) is None
-
-
-def test_pipe_contents_can_be_measured_where_the_system_allows():
-    import os
-    import sys
-
-    from gamebot.music.audio import buffered_bytes
-
-    read_end, write_end = os.pipe()
-    try:
-        os.write(write_end, b"x" * 1234)
-        with os.fdopen(read_end, "rb") as stdout:
-            measured = buffered_bytes(SimpleNamespace(_stdout=stdout))
-            assert measured == (1234 if sys.platform != "win32" else None)
-    finally:
-        os.close(write_end)
-
+# ------------------------------------------------------------------ a skip before the first packet
 
 async def test_a_skip_while_the_audio_is_readied_is_not_lost(fake_audio, monkeypatch):
     release = asyncio.Event()
     cleaned = []
 
-    async def slow_preroll(source):
+    async def slow_encryption(self):
         await release.wait()
-        return 1.0
 
-    monkeypatch.setattr(player_mod, "preroll", slow_preroll)
+    monkeypatch.setattr(player_mod.GuildPlayer, "_encryption_ready", slow_encryption)
     monkeypatch.setattr(player_mod.discord, "FFmpegOpusAudio",
                         lambda url, **kw: SimpleNamespace(url=url, cleanup=lambda: cleaned.append(url)))
     voice = FakeVoice()
@@ -1303,4 +1269,92 @@ async def test_skipping_during_the_pause_moves_on(fake_audio, monkeypatch):
     player.skip()
     await _until(lambda: voice.played == ["stream:next"], timeout=2)
     assert fake_audio == ["slow", "next"]  # not tried again after the skip
+    await manager.stop(1, None)
+
+
+# ------------------------------------------------------------------ who used the CPU, and starting fast
+
+def test_process_cpu_time_is_read_from_proc(tmp_path):
+    import os
+
+    from gamebot.music.voice import process_cpu_ms
+
+    (tmp_path / "77").mkdir()
+    # Field 2 is the command in brackets and may hold spaces and brackets itself.
+    (tmp_path / "77" / "stat").write_text("77 (odd (name) x) S 1 77 77 0 -1 4194304 1 0 0 0 250 50 30 20 20 0 1 0\n")
+    tick = 1000 // (os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100)
+    if hasattr(os, "sysconf"):
+        assert process_cpu_ms(77, proc=tmp_path) == 300 * tick
+        assert process_cpu_ms(77, children=True, proc=tmp_path) == 350 * tick
+    assert process_cpu_ms(78, proc=tmp_path) is None and process_cpu_ms(None, proc=tmp_path) is None
+
+
+async def test_song_entry_says_which_process_used_the_cpu(fake_audio, monkeypatch):
+    import itertools
+
+    from gamebot.music import diag
+
+    reads = itertools.count()
+    monkeypatch.setattr(player_mod, "cpu_stats", lambda: {"throttled_periods": 0, "used_ms": 1000 + 900 * next(reads)})
+    bot_cpu = iter([5000, 5300])
+    monkeypatch.setattr(player_mod, "process_cpu_ms", lambda pid, children=False: next(bot_cpu, None) if pid else None)
+    diag.SONGS.clear()
+    voice = FakeVoice(play_seconds=0.2)
+    manager, player = _player(voice)
+    player.queue.add(_tracks("one", duration=5))
+    player.ensure_running()
+    await _until(lambda: diag.recent_songs())
+    cpu = diag.recent_songs()[-1]["cpu_ms"]
+    assert cpu["bot"] == 300 and cpu["other"] == 600  # 900 ms in all; the rest wasn't the bot
+    await manager.stop(1, None)
+
+
+async def test_the_lookup_starts_before_the_card_is_posted(fake_audio, monkeypatch):
+    """Discord's answer to the card used to come before the song's audio was even looked for."""
+    order = []
+
+    class SlowChannel(FakeChannel):
+        async def send(self, content=None, **kwargs):
+            order.append("card requested")
+            await asyncio.sleep(0.2)  # Discord taking its time
+            order.append("card posted")
+            return await super().send(content, **kwargs)
+
+    async def find(track):
+        order.append("lookup started")
+        return Stream(url=f"stream:{track.title}", duration=track.duration)
+
+    monkeypatch.setattr(player_mod, "find_stream", find)
+    voice = FakeVoice()
+    manager, player = _player(voice)
+    player.channel = SlowChannel()
+    player.queue.add(_tracks("one", duration=5))
+    player.ensure_running()
+    await _until(lambda: voice.played)
+    assert order.index("lookup started") < order.index("card posted")
+    await manager.stop(1, None)
+
+
+async def test_a_slow_banner_no_longer_holds_the_song_back(fake_audio, monkeypatch):
+    from gamebot.music.ytdl import BACKGROUND
+
+    drawn = []
+
+    async def slow_banner(artwork, collection, text):
+        drawn.append(BACKGROUND.get())  # where it was drawn: the rationed helper
+        await asyncio.sleep(0.3)
+        return b"jpeg"
+
+    monkeypatch.setattr(player_mod, "make_banner", slow_banner)
+    voice = FakeVoice(play_seconds=1.0)
+    manager, player = _player(voice)
+    track = _tracks("one", duration=5)[0]
+    player.queue.add([track])
+    started = time.monotonic()
+    player.ensure_running()
+    await _until(lambda: voice.played == ["stream:one"])
+    assert time.monotonic() - started < 0.25  # playing before the banner was ready
+    await _until(lambda: track.banner == b"jpeg")
+    assert drawn == [True]
+    await _until(lambda: any(e.get("attachments") for e in player.channel.sent[0].edits))  # then added
     await manager.stop(1, None)
