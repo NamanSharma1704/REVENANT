@@ -25,7 +25,9 @@ from gamebot.music.audio import (
     check_playback,
     ffmpeg_options,
     ffmpeg_path,
+    NoAnswer,
     find_stream,
+    preroll,
     wait_until_ready,
     widen_pipe,
 )
@@ -39,6 +41,7 @@ from gamebot.music.card import CARD_FILENAME, make_banner, shaping_available
 from gamebot.music.diag import TailBuffer, note, recent, recent_songs, scrub, song, watch_gc
 from gamebot.music.views import (
     LOADING_FINDING,
+    LOADING_RETRY,
     LOADING_STARTING,
     LOADING_TUNNEL,
     banner_text,
@@ -76,6 +79,10 @@ ARTWORK_WAIT_SECONDS = 5
 VOICE_RECONNECT_SECONDS = 20
 # While a song is looked up, how often the card checks whether it is waiting for the WARP tunnel.
 LOADING_CHECK_SECONDS = 5
+# When YouTube doesn't answer twice in a row (a hiccup, often in a restart's busy first minutes), the song
+# is tried once more after this pause instead of being skipped: on 5 Dec the first song after a restart
+# was skipped that way while the next one, a minute later, played.
+NO_ANSWER_RETRY_SECONDS = 5
 # Right after joining, Discord's voice encryption (DAVE) may still be setting up; listeners' apps drop
 # frames sent before it is ready, cutting a song's first moments. Wait this long for it at most.
 ENCRYPTION_WAIT_SECONDS = 1.5
@@ -330,8 +337,14 @@ class GuildPlayer:
                 song("skipped while loading", waited_s=waited)
             return
         if loader.exception() is not None:
+            exc = loader.exception()
+            if isinstance(exc, NoAnswer) and retry:
+                song("youtube slow, trying again", waited_s=waited)
+                if await self._pause_before_retry():
+                    await self._play(track, retry=False, start_at=start_at, resumes=resumes)
+                return
             song("lookup failed", waited_s=waited)
-            await self._failed(track, loader.exception())
+            await self._failed(track, exc)
             return
         stream: Stream = loader.result()
         if not await self._voice_back():
@@ -369,7 +382,17 @@ class GuildPlayer:
 
         if self.voice.is_playing() or self.voice.is_paused():
             self.voice.stop()
-        await self._encryption_ready()
+        try:
+            prerolled = await preroll(source)  # FFmpeg's start-up burst done before the first packet
+            await self._encryption_ready()
+        except asyncio.CancelledError:  # stopped meanwhile
+            source.cleanup()
+            raise
+        if self._skip or self.closed:  # skipped while the audio was being readied
+            source.cleanup()
+            if not self.closed:
+                song("skipped while loading", waited_s=waited)
+            return
         before = self._counters()
         self._ffmpeg = process
         self._started, self._paused_total, self._paused_at = time.monotonic() - start_at, 0.0, None
@@ -396,6 +419,7 @@ class GuildPlayer:
         total = stream.duration or track.duration
         report = {
             "waited_s": waited,
+            "preroll_s": prerolled,
             "played_s": round(position - start_at),
             "length_s": round(total) if total else None,
             "from_s": round(start_at) if start_at else None,
@@ -462,6 +486,20 @@ class GuildPlayer:
                 # The whole container's CPU while the song played, in % of one core (the free plan allows 15).
                 report["cpu_percent"] = round((cpu_after["used_ms"] - cpu_before["used_ms"]) / (seconds * 10), 1)
         return report
+
+    async def _pause_before_retry(self) -> bool:
+        """YouTube didn't answer: say so on the card and give it a moment. False if skipped or stopped meanwhile."""
+        self.loading, self.loading_text = True, LOADING_RETRY
+        await self._update_panel()
+        deadline = time.monotonic() + NO_ANSWER_RETRY_SECONDS
+        try:
+            while time.monotonic() < deadline:
+                if self._skip or self.closed:
+                    return False
+                await asyncio.sleep(0.25)
+        finally:
+            self.loading = False
+        return not (self._skip or self.closed)
 
     async def _encryption_ready(self) -> None:
         """Give Discord's voice encryption a moment to finish setting up before the first frame goes out."""

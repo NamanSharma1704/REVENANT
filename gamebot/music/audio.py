@@ -79,6 +79,13 @@ PIPE_BYTES = 256 * 1024
 # libopus effort (0 to 10, FFmpeg's default 10) for songs that must be re-encoded from AAC: 5 takes
 # noticeably less CPU for a difference that is hard to hear at 128 kbps. Opus songs are copied untouched.
 REENCODE_EFFORT = 5
+# Audio held in the pipe before a song starts playing. FFmpeg prepares its head start (3 s) in a burst,
+# and while the audio thread was already sending, that burst cost each song's first 2 s a few 60 to 100 ms
+# gaps (7 on a re-encoded song on 5 Dec). Waiting for 2 s of it lets the burst finish before the first
+# packet; the song starts about a second later and smoothly. Sized for 128 kbps (16 KB/s), the lowest.
+PREROLL_SECONDS = 2.0
+PREROLL_BYTES_PER_SECOND = 16_000
+PREROLL_MAX_SECONDS = 4.0
 # When YouTube refuses the server outright, leave it alone for a while instead of deepening the block.
 YOUTUBE_COOLDOWN_SECONDS = 5 * 60
 # A YouTube Music result this much longer or shorter than the original is probably another version.
@@ -478,6 +485,39 @@ def ffmpeg_options(stream: Stream, *, start: float = 0.0) -> dict[str, Any]:
         "codec": "copy" if stream.is_opus else None,
         "bitrate": 128,
     }
+
+
+def buffered_bytes(source: Any) -> int | None:
+    """How much audio waits in a discord.FFmpegOpusAudio's pipe (Linux and macOS; None elsewhere)."""
+    stdout = getattr(source, "_stdout", None)
+    try:
+        import array
+        import fcntl
+        import termios
+
+        count = array.array("i", [0])
+        fcntl.ioctl(stdout.fileno(), termios.FIONREAD, count, True)
+    except (ImportError, AttributeError, OSError, ValueError):
+        return None
+    return int(count[0])
+
+
+async def preroll(source: Any, seconds: float = PREROLL_SECONDS, limit: float = PREROLL_MAX_SECONDS) -> float | None:
+    """Wait until FFmpeg has `seconds` of audio ready (or has stopped, or `limit` passed).
+
+    Returns how long it waited, or None where the pipe can't be measured (then it doesn't wait).
+    """
+    want = int(seconds * PREROLL_BYTES_PER_SECOND)
+    started = time.monotonic()
+    process = getattr(source, "_process", None)
+    while True:
+        have = buffered_bytes(source)
+        if have is None:
+            return None
+        waited = time.monotonic() - started
+        if have >= want or waited >= limit or (process is not None and process.poll() is not None):
+            return round(waited, 2)
+        await asyncio.sleep(0.05)
 
 
 def widen_pipe(source: Any) -> bool:

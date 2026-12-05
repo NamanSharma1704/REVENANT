@@ -24,6 +24,8 @@ LOADING_FINDING = "🔍 Finding the audio…"
 LOADING_STARTING = "⏳ Starting…"
 # While the WARP tunnel (re)starts, every YouTube lookup waits for it; say so rather than look stuck.
 LOADING_TUNNEL = "🔍 Finding the audio… (waiting for the YouTube connection to start)"
+# YouTube didn't answer twice in a row: the song is tried once more after a short pause.
+LOADING_RETRY = "🔍 Finding the audio… (YouTube is slow, trying again)"
 QUEUE_PAGE_SIZE = 10
 
 

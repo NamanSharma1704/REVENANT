@@ -1184,3 +1184,123 @@ async def test_skip_notices_are_silent(fake_audio):
     notice = next(m for m in player.channel.sent if "Skipped" in (m.kwargs.get("content") or ""))
     assert notice.kwargs.get("silent") is True
     await manager.stop(1, None)
+
+
+# ------------------------------------------------------------------ a smooth song start
+
+async def test_preroll_waits_for_ffmpegs_head_start(monkeypatch):
+    from gamebot.music import audio as audio_mod
+
+    readings = iter([0, 8_000, 20_000, 40_000, 40_000])
+    monkeypatch.setattr(audio_mod, "buffered_bytes", lambda source: next(readings))
+    running = SimpleNamespace(_process=SimpleNamespace(poll=lambda: None))
+    waited = await audio_mod.preroll(running, seconds=2.0, limit=5)
+    assert waited is not None and next(readings) == 40_000  # stopped at the first reading over 32 KB
+
+    monkeypatch.setattr(audio_mod, "buffered_bytes", lambda source: 100)
+    assert await audio_mod.preroll(running, seconds=2.0, limit=0.1) >= 0.1  # never enough: plays anyway
+    ended = SimpleNamespace(_process=SimpleNamespace(poll=lambda: 0))  # a very short song, FFmpeg done
+    assert await audio_mod.preroll(ended, seconds=2.0, limit=5) < 0.1
+    monkeypatch.setattr(audio_mod, "buffered_bytes", lambda source: None)  # Windows: can't tell, no wait
+    assert await audio_mod.preroll(running) is None
+
+
+def test_pipe_contents_can_be_measured_where_the_system_allows():
+    import os
+    import sys
+
+    from gamebot.music.audio import buffered_bytes
+
+    read_end, write_end = os.pipe()
+    try:
+        os.write(write_end, b"x" * 1234)
+        with os.fdopen(read_end, "rb") as stdout:
+            measured = buffered_bytes(SimpleNamespace(_stdout=stdout))
+            assert measured == (1234 if sys.platform != "win32" else None)
+    finally:
+        os.close(write_end)
+
+
+async def test_a_skip_while_the_audio_is_readied_is_not_lost(fake_audio, monkeypatch):
+    release = asyncio.Event()
+    cleaned = []
+
+    async def slow_preroll(source):
+        await release.wait()
+        return 1.0
+
+    monkeypatch.setattr(player_mod, "preroll", slow_preroll)
+    monkeypatch.setattr(player_mod.discord, "FFmpegOpusAudio",
+                        lambda url, **kw: SimpleNamespace(url=url, cleanup=lambda: cleaned.append(url)))
+    voice = FakeVoice()
+    manager, player = _player(voice)
+    player.queue.add(_tracks("one", "two", duration=5))
+    player.ensure_running()
+    await _until(lambda: fake_audio == ["one"])
+    await asyncio.sleep(0.05)
+    player.skip()  # nothing is playing yet: only the flag can carry it
+    release.set()
+    await _until(lambda: voice.played == ["stream:two"])
+    assert "stream:one" in cleaned  # its FFmpeg was stopped, not left running
+    await manager.stop(1, None)
+
+
+# ------------------------------------------------------------------ YouTube slow: try once more, then skip
+
+def _no_answer_first(fake_audio, monkeypatch, failures):
+    from gamebot.music.audio import NO_ANSWER
+
+    calls = {"n": 0}
+
+    async def slow_youtube(track):
+        fake_audio.append(track.title)
+        calls["n"] += 1
+        if track.title == "slow" and calls["n"] <= failures:
+            raise audio.NoAnswer(NO_ANSWER)
+        return Stream(url=f"stream:{track.title}", duration=track.duration)
+
+    monkeypatch.setattr(player_mod, "find_stream", slow_youtube)
+    monkeypatch.setattr(player_mod, "NO_ANSWER_RETRY_SECONDS", 0.1)
+
+
+async def test_a_song_youtube_was_slow_for_is_tried_once_more(fake_audio, monkeypatch):
+    from gamebot.music import diag
+
+    _no_answer_first(fake_audio, monkeypatch, failures=1)
+    diag.SONGS.clear()
+    voice = FakeVoice()
+    manager, player = _player(voice)
+    player.queue.add(_tracks("slow", duration=5))
+    player.ensure_running()
+    await _until(lambda: voice.played == ["stream:slow"])
+    card = player.channel.sent[0]
+    assert any("YouTube is slow, trying again" in card_parts(e["view"])[0] for e in card.edits if e.get("view"))
+    assert [s["outcome"] for s in diag.recent_songs()][:1] == ["youtube slow, trying again"]
+    assert not any("Skipped" in (m.kwargs.get("content") or "") for m in player.channel.sent)
+    await manager.stop(1, None)
+
+
+async def test_a_song_youtube_stays_slow_for_is_skipped_after_the_second_try(fake_audio, monkeypatch):
+    _no_answer_first(fake_audio, monkeypatch, failures=2)
+    voice = FakeVoice()
+    manager, player = _player(voice)
+    player.queue.add(_tracks("slow", "next", duration=5))
+    player.ensure_running()
+    await _until(lambda: voice.played == ["stream:next"])
+    assert fake_audio[:2] == ["slow", "slow"]
+    assert any("didn't answer in time" in (m.kwargs.get("content") or "") for m in player.channel.sent)
+    await manager.stop(1, None)
+
+
+async def test_skipping_during_the_pause_moves_on(fake_audio, monkeypatch):
+    _no_answer_first(fake_audio, monkeypatch, failures=1)
+    monkeypatch.setattr(player_mod, "NO_ANSWER_RETRY_SECONDS", 5)
+    voice = FakeVoice()
+    manager, player = _player(voice)
+    player.queue.add(_tracks("slow", "next", duration=5))
+    player.ensure_running()
+    await _until(lambda: player.loading_text.endswith("trying again)"))
+    player.skip()
+    await _until(lambda: voice.played == ["stream:next"], timeout=2)
+    assert fake_audio == ["slow", "next"]  # not tried again after the skip
+    await manager.stop(1, None)
