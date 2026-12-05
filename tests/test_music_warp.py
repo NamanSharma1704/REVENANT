@@ -310,3 +310,47 @@ async def test_a_tunnel_that_stopped_carrying_traffic_is_restarted_on_the_same_e
 async def test_without_a_tunnel_a_stall_check_does_nothing(monkeypatch):
     monkeypatch.setattr(warp, "TUNNEL", None)
     assert await warp.recheck_tunnel("search stalled") is False
+
+
+async def test_tunnel_tools_run_go_on_one_thread(monkeypatch, tmp_path):
+    """Go's garbage collector bursting across cores used up the CPU allowance at once and stalled the audio."""
+    import asyncio
+
+    envs = []
+
+    class FakeProc:
+        returncode = None
+
+        def __init__(self):
+            self._done = asyncio.Event()
+
+        def terminate(self):
+            self.returncode = 0
+            self._done.set()
+
+        def kill(self):
+            self.terminate()
+
+        async def wait(self):
+            await self._done.wait()
+            return self.returncode
+
+    async def fake_exec(*args, **kwargs):
+        envs.append(kwargs.get("env") or {})
+        return FakeProc()
+
+    tunnel = warp.WarpTunnel(tmp_path)
+
+    async def fake_prepare(wgcf):
+        return tmp_path / "wireproxy.conf"
+
+    async def fake_working():
+        return None
+
+    monkeypatch.setattr(warp.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(tunnel, "_prepare", fake_prepare)
+    monkeypatch.setattr(tunnel, "_wait_until_working", fake_working)
+    tunnel._task = asyncio.create_task(tunnel._run("wgcf", "wireproxy"))
+    assert await tunnel.wait_settled(2) is not None
+    await tunnel.stop()
+    assert envs and envs[0].get("GOMAXPROCS") == "1" and "PATH" in envs[0]  # the rest of the environment kept

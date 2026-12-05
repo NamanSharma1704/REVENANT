@@ -161,3 +161,36 @@ def test_helper_runs_at_the_lowest_cpu_priority(monkeypatch):
     assert worker.lower_priority(4321) is False
     monkeypatch.delattr(worker.os, "setpriority")
     assert worker.lower_priority(4321) is False  # Windows
+
+
+def test_helper_is_kept_on_one_cpu_core(monkeypatch):
+    """A 4 ms slice must not become 4 ms on each of several cores (gaps every 100 ms on 5 Dec)."""
+    pinned = []
+    monkeypatch.setattr(worker.os, "sched_getaffinity", lambda pid: {0, 1, 2, 3}, raising=False)
+    monkeypatch.setattr(worker.os, "sched_setaffinity", lambda pid, cpus: pinned.append((pid, set(cpus))), raising=False)
+    assert worker.pin_to_one_cpu(4321) is True and pinned == [(4321, {3})]
+    monkeypatch.delattr(worker.os, "sched_setaffinity")
+    assert worker.pin_to_one_cpu(4321) is False  # Windows and macOS
+
+
+async def test_a_new_helper_process_is_limited_before_it_loads_anything(monkeypatch):
+    applied = []
+
+    class FakeStdout:
+        async def readline(self):
+            return b""
+
+    class FakeProc:
+        pid, returncode, stdout, stdin = 4321, None, FakeStdout(), None
+
+    async def fake_exec(*args, **kwargs):
+        return FakeProc()
+
+    monkeypatch.setattr(worker.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr(worker, "lower_priority", lambda pid: applied.append(("nice", pid)))
+    monkeypatch.setattr(worker, "pin_to_one_cpu", lambda pid: applied.append(("one core", pid)))
+    monkeypatch.setattr(worker, "supported", lambda: False)  # no pacing thread in this test
+    helper = worker.ExtractWorker(lambda: False)
+    await helper.start()
+    assert applied == [("nice", 4321), ("one core", 4321)]
+    assert worker.RUN_SECONDS <= 0.004

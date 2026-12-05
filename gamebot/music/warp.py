@@ -51,6 +51,9 @@ TRACE_URL = "https://www.cloudflare.com/cdn-cgi/trace"
 WARP_ENDPOINT = ("engage.cloudflareclient.com", 2408)
 START_TIMEOUT_SECONDS = 45  # the first start on a small cloud CPU can take a while
 RESTART_DELAYS = (5, 15, 60, 300)
+# wgcf and wireproxy are Go programs. One OS thread for their Go code keeps the garbage collector from
+# bursting across all cores, which uses up the 0.15 CPU allowance at once and stalls the audio.
+GO_ENV = {"GOMAXPROCS": "1"}
 # How long a YouTube request waits for the tunnel while it is (re)starting. On Render a first start
 # often times out and the automatic retry 5 seconds later works, so this covers one retry.
 WAIT_FOR_START_SECONDS = START_TIMEOUT_SECONDS * 2 + 15
@@ -304,6 +307,7 @@ class WarpTunnel:
                 self._proc = await asyncio.create_subprocess_exec(
                     wireproxy, "-c", str(config),
                     stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                    env={**os.environ, **GO_ENV},
                 )
                 await self._wait_until_working()
                 self.state, self.error, self.up_since = "running", None, time.monotonic()
@@ -356,7 +360,8 @@ class WarpTunnel:
 
     async def _tool(self, *args: str, timeout: float = 60) -> None:
         proc = await asyncio.create_subprocess_exec(
-            *args, cwd=str(self.state_dir), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+            *args, cwd=str(self.state_dir), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            env={**os.environ, **GO_ENV},
         )
         try:
             out, _ = await asyncio.wait_for(proc.communicate(), timeout)

@@ -11,7 +11,13 @@ own process group, and while audio is playing a pacing thread lets that group
 run in short slices (RUN_SECONDS of every PERIOD_SECONDS) by pausing it with
 SIGSTOP and resuming it with SIGCONT. Bot plus helper then stay under the
 limit, so the host never has to freeze the audio. The helper runs at full
-speed when nothing is playing. Pausing needs POSIX signals, so on Windows
+speed when nothing is playing.
+
+A slice only limits CPU if the helper can't run on several cores at once:
+on 5 Dec, while the helper worked during a song, the audio had a gap every
+100 ms, one per slice, likely yt-dlp's JavaScript runtime running several
+threads in each. So the helper is pinned to one CPU core (pin_to_one_cpu),
+which its children inherit, and slices are 4 ms. Pausing needs POSIX signals, so on Windows
 (local development) background work simply stays in the bot.
 
 The helper also runs at the lowest CPU priority, so within its slices the
@@ -37,8 +43,10 @@ from typing import Any, Callable
 
 log = logging.getLogger(__name__)
 
-# 6 ms of every 100 ms for the helper, plus about 2 ms for the audio, stays under a 15 ms (0.15 CPU) quota.
-RUN_SECONDS = 0.006
+# 4 ms of every 100 ms for the helper. Pinned to one core, a slice can't use more CPU than its length, so
+# with about 2 ms for the audio and FFmpeg and a few ms of slack for a late stop it stays under the 15 ms
+# (0.15 CPU) quota. With 6 ms and no pinning each slice used the quota up, a ~90 ms gap in the audio.
+RUN_SECONDS = 0.004
 PERIOD_SECONDS = 0.1
 REQUEST_TIMEOUT_SECONDS = 240
 # The helper's CPU priority (nice, 0 normal to 19 lowest), inherited by yt-dlp's JavaScript runtime. Within
@@ -53,6 +61,18 @@ def lower_priority(pid: int) -> bool:
     try:
         os.setpriority(os.PRIO_PROCESS, pid, NICENESS)
     except OSError:
+        return False
+    return True
+
+
+def pin_to_one_cpu(pid: int) -> bool:
+    """Keep a process, and what it starts later, on a single CPU core (Linux). False where it can't."""
+    if not hasattr(os, "sched_setaffinity"):
+        return False
+    try:
+        cpus = sorted(os.sched_getaffinity(0))
+        os.sched_setaffinity(pid, {cpus[-1]})
+    except (OSError, IndexError):
         return False
     return True
 
@@ -96,6 +116,7 @@ class ExtractWorker:
                 start_new_session=True,  # its own process group, so pausing also covers yt-dlp's JS runtime
             )
             lower_priority(self._proc.pid)  # before it gets far into loading yt-dlp
+            pin_to_one_cpu(self._proc.pid)
             self._reader = asyncio.create_task(self._read_replies(self._proc), name="extract-worker-reader")
             if self._pacer is None and supported():
                 self._pacer = threading.Thread(target=self._pace, name="extract-worker-pacer", daemon=True)
