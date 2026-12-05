@@ -27,6 +27,15 @@ def test_profile_becomes_ipv6_only_and_keeps_its_keys():
     assert "PublicKey = ZZZZzzzzYYYYyyyyXXXXxxxxWWWWwwwwVVVVvvvvUUU=" in out
 
 
+def test_tunnel_is_kept_alive_while_idle():
+    """After 14 quiet hours the tunnel had stopped carrying traffic and the first song took 30.7 s."""
+    out = warp.single_family(PROFILE, "ipv4")
+    interface, peer = out.split("[Peer]", 1)
+    assert "PersistentKeepalive = 25\n" in peer and "PersistentKeepalive" not in interface
+    kept = warp.single_family(PROFILE.replace("[Peer]\n", "[Peer]\nPersistentKeepalive = 10\n"), "ipv4")
+    assert kept.count("PersistentKeepalive") == 1 and "PersistentKeepalive = 10" in kept  # wgcf's own value wins
+
+
 def test_profile_without_ipv6_is_rejected():
     import pytest
 

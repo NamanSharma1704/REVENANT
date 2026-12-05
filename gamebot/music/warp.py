@@ -62,6 +62,10 @@ DEFAULT_FAMILY = "ipv4"  # the exit tried first (see the module docstring); WARP
 LABELS = {"ipv6": "IPv6", "ipv4": "IPv4"}
 # After YouTube refuses an exit, don't switch back to it for this long.
 SKIP_REFUSED_EXIT_SECONDS = 30 * 60
+# WireGuard sends nothing while idle, and behind the host's NAT an idle tunnel can stop carrying traffic: after
+# 14 quiet hours on 5 Dec the first song's lookup stalled, the tunnel had to be found dead and restarted, and
+# the song took 30.7 s to start. A keepalive every 25 s (WireGuard's usual value behind NAT) keeps it open.
+KEEPALIVE_SECONDS = 25
 # When a YouTube request stalls, the tunnel is checked (Cloudflare's trace page through it) at most this
 # often, and restarted only if the check fails: wireproxy can keep running after traffic stops getting through.
 RECHECK_INTERVAL_SECONDS = 60
@@ -95,9 +99,15 @@ def single_family(profile: str, family: str, endpoint: str | None = None) -> str
 
     lines = []
     has_address = False
+    peer_at: int | None = None
+    has_keepalive = False
     for line in profile.splitlines():
         key, sep, value = line.partition("=")
         name = key.strip().lower()
+        if line.strip().lower() == "[peer]":
+            peer_at = len(lines)
+        if sep and name == "persistentkeepalive":
+            has_keepalive = True
         if sep and name == "address":
             kept = [a.strip() for a in value.split(",") if keep(a.strip())]
             has_address = has_address or bool(kept)
@@ -112,6 +122,8 @@ def single_family(profile: str, family: str, endpoint: str | None = None) -> str
         lines.append(line)
     if not has_address:
         raise ValueError(f"the WARP profile has no {LABELS[family]} address")
+    if peer_at is not None and not has_keepalive:
+        lines.insert(peer_at + 1, f"PersistentKeepalive = {KEEPALIVE_SECONDS}")
     return "\n".join(lines) + "\n"
 
 

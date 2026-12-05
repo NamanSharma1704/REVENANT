@@ -49,9 +49,12 @@ class SendTiming:
         self.recent: collections.deque[tuple[float, int]] = collections.deque(maxlen=12)
         self.stalls = 0  # times the player was this late and resumed at normal pace (see TrackedVoiceClient)
         self.stalled_ms = 0.0
+        self.first_ms: int | None = None  # from play() to the first packet: FFmpeg starting and reaching YouTube
 
     def tick(self) -> None:
         now = time.perf_counter()
+        if self.first_ms is None:
+            self.first_ms = round((now - self.started) * 1000)
         if self.last is not None:
             gap = (now - self.last) * 1000
             self.max_gap_ms = max(self.max_gap_ms, gap)
@@ -70,6 +73,7 @@ class SendTiming:
     def summary(self) -> dict[str, Any]:
         return {
             "frames": self.frames,
+            "first_packet_ms": self.first_ms,
             "stalls_absorbed": self.stalls,
             "stalled_ms": round(self.stalled_ms),
             f"gaps_over_{self.BIG_GAP_MS}ms": self.big_gaps,

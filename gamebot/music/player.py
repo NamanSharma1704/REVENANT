@@ -33,7 +33,15 @@ from gamebot.music.audio import (
 from gamebot.music.models import Resolved, Stream, Track
 from gamebot.music.queue import MusicQueue
 from gamebot.music.sources import MusicResolver, spotify_track_artwork
-from gamebot.music.warp import current_exit, start_tunnel, stop_tunnel, tunnel_expected, tunnel_pid, tunnel_status
+from gamebot.music.warp import (
+    current_exit,
+    recheck_tunnel,
+    start_tunnel,
+    stop_tunnel,
+    tunnel_expected,
+    tunnel_pid,
+    tunnel_status,
+)
 from gamebot.music.worker import ExtractWorker, get_worker, set_worker, supported as worker_supported
 from gamebot.music.ytdl import BACKGROUND, RUNS, BotCheckError, TunnelNotReady, deno_path
 from gamebot.music.card import CARD_FILENAME, make_banner, shaping_available
@@ -66,7 +74,11 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 PANEL_REFRESH_SECONDS = 15  # progress bar update interval
-PREFETCH_AFTER_SECONDS = 15  # start finding the next song this far into the current one
+# Preparing the songs ahead starts this far into a song (in the rationed helper), and covers this many: the
+# next one first, then the one after it. At 15 s and one song, a skip in a song's first 30 s or so landed
+# on a song that still had to be looked up, 5 to 17 s on Render's CPU (17.7 s on 5 Dec).
+PREFETCH_AFTER_SECONDS = 5
+PREFETCH_AHEAD = 2
 STREAM_MAX_AGE_SECONDS = 20 * 60  # refetch a prepared link older than this
 FAILED_START_SECONDS = 3  # a song that "ends" this quickly failed to open
 MAX_FAILURES_IN_A_ROW = 5
@@ -320,13 +332,26 @@ class GuildPlayer:
         self.loading = True
         # Already prepared (prefetched): only the link's short wait is left. Otherwise it is looked up first.
         self.loading_text = LOADING_STARTING if retry and self._prepared(track) else LOADING_FINDING
-        # The lookup starts first and the card is posted while it runs: Discord's answer to the card
-        # (a request or two) no longer comes before the song's audio is even looked for.
+        # The lookup starts first and the card is updated alongside it: a song prepared in advance starts
+        # playing without waiting for Discord's answer to the card (a request or two, about half a second).
         self._loader = asyncio.create_task(self._stream_for(track, fresh=not retry))
-        if retry:
-            await self._post_panel()  # the song's card appears at once, marked as loading
-        else:
-            await self._update_panel()  # a retry or a resume: the card says the audio is being found again
+        # retry: the song's card appears at once, marked as loading; else (a retry or a resume) it says so.
+        card = asyncio.create_task(self._post_panel() if retry else self._update_panel(), name=f"music-card-{self.guild.id}")
+        card.add_done_callback(_ignore_result)
+        try:
+            await self._play_loaded(track, card, began=began, retry=retry, start_at=start_at, resumes=resumes)
+        finally:
+            await self._settle_card(card)  # never two cards in flight: the next song's waits for this one
+
+    @staticmethod
+    async def _settle_card(card: asyncio.Task) -> None:
+        if not card.done():
+            await asyncio.wait({card})
+
+    async def _play_loaded(
+        self, track: Track, card: asyncio.Task, *, began: float, retry: bool, start_at: float, resumes: int
+    ) -> None:
+        """The rest of _play: wait for the audio lookup, then play it."""
         try:
             while not self._loader.done():
                 await asyncio.wait({self._loader}, timeout=LOADING_CHECK_SECONDS)
@@ -341,6 +366,7 @@ class GuildPlayer:
                 song("skipped while loading", waited_s=waited)
             return
         if loader.exception() is not None:
+            await self._settle_card(card)
             exc = loader.exception()
             if isinstance(exc, NoAnswer) and retry:
                 song("youtube slow, trying again", waited_s=waited)
@@ -413,6 +439,7 @@ class GuildPlayer:
             song("could not play", waited_s=waited)
             await self._failed(track, exc)
             return
+        await self._settle_card(card)  # the audio is already going; now the card catches up
         await self._update_panel()
         self._ticker = asyncio.create_task(self._tick())
         try:
@@ -493,7 +520,8 @@ class GuildPlayer:
         timing = getattr(self.voice, "timing", None)
         if isinstance(timing, SendTiming):
             report.update(gaps_over_60ms=timing.big_gaps, gaps_over_200ms=timing.huge_gaps,
-                          max_gap_ms=round(timing.max_gap_ms), stalls_absorbed=timing.stalls)
+                          max_gap_ms=round(timing.max_gap_ms), stalls_absorbed=timing.stalls,
+                          first_audio_ms=timing.first_ms)
         unencrypted = getattr(self.voice, "frames_without_e2ee", None)
         if isinstance(unencrypted, int) and isinstance(before["unencrypted"], int):
             report["unencrypted_frames"] = unencrypted - before["unencrypted"]
@@ -585,11 +613,12 @@ class GuildPlayer:
         await self._notice(f"⚠️ Skipped **{discord.utils.escape_markdown(track.label)}**: {exc}")
 
     async def _tick(self) -> None:
-        """Refresh the progress bar, and prepare the next song once this one is under way."""
+        """Prepare the songs ahead once this one is under way, and refresh the progress bar."""
+        await asyncio.sleep(PREFETCH_AFTER_SECONDS)
+        self._start_prefetch()
         while True:
             await asyncio.sleep(PANEL_REFRESH_SECONDS)
-            if self.elapsed >= PREFETCH_AFTER_SECONDS:
-                self._start_prefetch()
+            self._start_prefetch()  # the queue may have changed (added, removed, shuffled)
             if not self.paused:
                 await self._update_panel()
 
@@ -603,22 +632,30 @@ class GuildPlayer:
         """
         if not track.artwork and track.source == "Spotify" and track.url:
             with contextlib.suppress(asyncio.TimeoutError):
-                track.artwork = await asyncio.wait_for(
-                    spotify_track_artwork(self.manager.http, track.url), ARTWORK_WAIT_SECONDS
-                )
+                cover = await asyncio.wait_for(spotify_track_artwork(self.manager.http, track.url), ARTWORK_WAIT_SECONDS)
+                if cover:  # replaces the YouTube thumbnail used until it came
+                    track.artwork = cover
 
     async def _fetch(self, track: Track) -> tuple[Stream, float]:
-        # The cover is looked up alongside the audio; only the banner, drawn below, needs it.
-        stream, _ = await asyncio.gather(find_stream(track), self._ensure_artwork(track))
+        # The cover is looked up alongside the audio; only the banner needs it, so a song that is being
+        # waited for doesn't wait for it (it used to, up to 5 s when Spotify was slow).
+        artwork = asyncio.create_task(self._ensure_artwork(track))
+        artwork.add_done_callback(_ignore_result)
+        try:
+            stream = await find_stream(track)
+        except BaseException:
+            artwork.cancel()
+            raise
         track.played_via = stream.via
-        track.artwork = track.artwork or stream.artwork
+        track.artwork = track.artwork or stream.artwork  # until Spotify's cover arrives
         if BACKGROUND.get():
+            await asyncio.wait({artwork})
             await self._prepare_banner(track)  # preparing the next song: the banner is part of the job
         else:
-            self._banner_later(track)  # a song is waiting for this: it starts now, the banner follows
+            self._banner_later(track, artwork)  # a song is waiting for this: it starts now, the banner follows
         return stream, time.monotonic()
 
-    def _banner_later(self, track: Track) -> None:
+    def _banner_later(self, track: Track, artwork: asyncio.Task | None = None) -> None:
         """Draw the banner after the song has started, in the rationed helper, and add it to the card.
 
         Drawn before the song (downloading the artwork, then Pillow), it held every song that wasn't
@@ -627,6 +664,8 @@ class GuildPlayer:
 
         async def draw() -> None:
             BACKGROUND.set(True)  # this task only
+            if artwork is not None:
+                await asyncio.wait({artwork})  # Spotify's cover, when it is one of its playlist songs
             await self._prepare_banner(track)
             if track.banner is not None and self.queue.current is track and not self.closed:
                 await self._update_panel()
@@ -653,14 +692,24 @@ class GuildPlayer:
         return await self._fetch(track)
 
     def _start_prefetch(self) -> None:
-        upcoming = self.queue.peek()
-        keep = upcoming.uid if upcoming else None
-        for uid in [u for u in self._prefetch if u != keep]:
+        """Prepare the songs ahead in the helper, one at a time and nearest first: the helper does one lookup
+        at a time anyway, and the next song matters most. Each finished one starts the one after it."""
+        if self.closed:
+            return
+        ahead = self.queue.peek_ahead(PREFETCH_AHEAD)
+        keep = {track.uid for track in ahead}
+        for uid in [u for u in self._prefetch if u not in keep]:
             self._prefetch.pop(uid).cancel()
-        if upcoming is not None and upcoming.uid not in self._prefetch:
-            task = asyncio.create_task(self._background_fetch(upcoming))
-            task.add_done_callback(_ignore_result)
-            self._prefetch[upcoming.uid] = task
+        for track in ahead:
+            task = self._prefetch.get(track.uid)
+            if task is None:
+                task = asyncio.create_task(self._background_fetch(track))
+                task.add_done_callback(_ignore_result)
+                task.add_done_callback(lambda _done: self._start_prefetch())
+                self._prefetch[track.uid] = task
+                return
+            if not task.done():
+                return
 
     async def _stream_for(self, track: Track, *, fresh: bool = False) -> Stream:
         task = self._prefetch.pop(track.uid, None)
@@ -959,7 +1008,19 @@ class MusicManager:
         if player is None:
             player = self.players[guild.id] = GuildPlayer(self, guild)
             self._wake_helper()
+            self._check_tunnel()
         return player
+
+    def _check_tunnel(self) -> None:
+        """A listening session starts: make sure the tunnel carries traffic while the playlist is read.
+
+        After a quiet spell the tunnel can be dead (14 hours on 5 Dec), and the first song's lookup then
+        stalled before that was noticed: 30.7 s to start. Checked now, alongside reading the link, a dead
+        tunnel is already restarting when the lookup needs it. (At most one check a minute, see recheck.)
+        """
+        if tunnel_expected():
+            task = asyncio.create_task(recheck_tunnel("a listening session started"), name="warp-check")
+            task.add_done_callback(_ignore_result)
 
     async def stop(self, guild_id: int, message: str | None) -> bool:
         player = self.players.pop(guild_id, None)

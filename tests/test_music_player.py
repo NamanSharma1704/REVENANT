@@ -907,6 +907,7 @@ def test_loading_card_can_say_what_it_is_doing():
 
 async def test_card_says_finding_then_starting_while_a_song_is_looked_up(fake_audio, monkeypatch):
     async def found_but_not_ready(track):
+        await asyncio.sleep(0.2)  # looking it up: the card is posted meanwhile
         return Stream(url=f"stream:{track.title}", duration=track.duration, available_at=time.time() + 3)
 
     async def no_wait(stream):
@@ -1309,8 +1310,8 @@ async def test_song_entry_says_which_process_used_the_cpu(fake_audio, monkeypatc
     await manager.stop(1, None)
 
 
-async def test_the_lookup_starts_before_the_card_is_posted(fake_audio, monkeypatch):
-    """Discord's answer to the card used to come before the song's audio was even looked for."""
+async def test_a_song_does_not_wait_for_discord_to_post_its_card(fake_audio, monkeypatch):
+    """The card used to be posted (a request or two) before the audio was looked for, then before it played."""
     order = []
 
     class SlowChannel(FakeChannel):
@@ -1324,14 +1325,23 @@ async def test_the_lookup_starts_before_the_card_is_posted(fake_audio, monkeypat
         order.append("lookup started")
         return Stream(url=f"stream:{track.title}", duration=track.duration)
 
+    real_play = FakeVoice.play
+
+    def play(self, source, after):
+        order.append("audio started")
+        real_play(self, source, after)
+
     monkeypatch.setattr(player_mod, "find_stream", find)
-    voice = FakeVoice()
+    monkeypatch.setattr(FakeVoice, "play", play)
+    voice = FakeVoice(play_seconds=1.0)
     manager, player = _player(voice)
     player.channel = SlowChannel()
     player.queue.add(_tracks("one", duration=5))
     player.ensure_running()
-    await _until(lambda: voice.played)
+    await _until(lambda: "card posted" in order and voice.played)
     assert order.index("lookup started") < order.index("card posted")
+    assert order.index("audio started") < order.index("card posted")  # playing while Discord answers
+    await _until(lambda: player.channel.sent and player.channel.sent[0].edits)  # then the card shows it
     await manager.stop(1, None)
 
 
@@ -1396,3 +1406,104 @@ def test_discord_py_hands_the_file_to_ffmpeg_without_a_copying_thread(monkeypatc
     assert source._pipe_reader_thread is None  # no thread to spin
     assert spawned["stderr"] is errors  # FFmpeg writes into the file itself
     errors.close()
+
+
+# ------------------------------------------------------------------ songs ready before they are needed (5 Dec)
+
+def test_peek_ahead_follows_the_loop_mode():
+    queue = MusicQueue()
+    one, two, three = _tracks("one", "two", "three")
+    queue.add([one, two, three])
+    queue.advance()
+    assert queue.peek_ahead(2) == [two, three]
+    queue.loop = "track"
+    assert queue.peek_ahead(2) == [one]
+    queue.loop = "queue"
+    queue.remove(1)
+    queue.remove(1)
+    assert queue.peek_ahead(2) == [one]  # starts over
+
+
+async def test_the_next_two_songs_are_prepared_nearest_first(fake_audio, monkeypatch):
+    events = []
+
+    async def find(track):
+        events.append(f"{track.title} start")
+        await asyncio.sleep(0.1)
+        events.append(f"{track.title} end")
+        return Stream(url=f"stream:{track.title}", duration=track.duration)
+
+    monkeypatch.setattr(player_mod, "find_stream", find)
+    monkeypatch.setattr(player_mod, "PREFETCH_AFTER_SECONDS", 0.05)
+    voice = FakeVoice(play_seconds=5)
+    manager, player = _player(voice)
+    player.queue.add(_tracks("one", "two", "three", "four", duration=300))
+    player.ensure_running()
+    await _until(lambda: "three end" in events)
+    assert events.index("two start") < events.index("two end") < events.index("three start")  # one at a time
+    assert "four start" not in events  # two ahead, not more
+    await manager.stop(1, None)
+
+
+async def test_a_skip_lands_on_a_song_that_is_already_ready(fake_audio, monkeypatch):
+    """A skip in a song's first 30 s used to land on a song still to be looked up: 17.7 s on 5 Dec."""
+    monkeypatch.setattr(player_mod, "PREFETCH_AFTER_SECONDS", 0.05)
+    voice = FakeVoice(play_seconds=5)
+    manager, player = _player(voice)
+    player.queue.add(_tracks("one", "two", "three", duration=300))
+    player.ensure_running()
+    await _until(lambda: fake_audio == ["one", "two", "three"])  # both ahead prepared during song one
+    player.skip()
+    await _until(lambda: voice.played[-1:] == ["stream:two"])
+    assert fake_audio == ["one", "two", "three"]  # no new lookup for the song skipped to
+    await manager.stop(1, None)
+
+
+async def test_a_slow_spotify_cover_never_holds_up_the_audio_lookup(fake_audio, monkeypatch):
+    """With the real 5 s cap: the song starts at once and the cover follows for the banner."""
+
+    class SlowSpotify:
+        async def get_json(self, url, **kwargs):
+            await asyncio.sleep(30)
+
+    voice = FakeVoice(play_seconds=0.5)
+    manager, player = _player(voice)
+    manager.http = SlowSpotify()
+    track = Track(title="spotify song", duration=5, source="Spotify", url="https://open.spotify.com/track/abc")
+    player.queue.add([track])
+    started = time.monotonic()
+    player.ensure_running()
+    await _until(lambda: voice.played == ["stream:spotify song"], timeout=2)
+    assert time.monotonic() - started < 1.0  # not the 5 s cover wait
+    await manager.stop(1, None)
+
+
+async def test_a_listening_session_starts_with_a_tunnel_check(fake_audio, monkeypatch):
+    """After 14 quiet hours the tunnel was dead and the first song took 30.7 s to start."""
+    checks = []
+
+    async def recheck(reason):
+        checks.append(reason)
+        return True
+
+    monkeypatch.setattr(player_mod, "tunnel_expected", lambda: True)
+    monkeypatch.setattr(player_mod, "recheck_tunnel", recheck)
+    manager = MusicManager(bot=SimpleNamespace(), http=SimpleNamespace())
+    guild = SimpleNamespace(id=7, voice_client=None, me=SimpleNamespace(id=99), get_member=lambda uid: None)
+    manager.get_or_create(guild)
+    manager.get_or_create(guild)  # same session: no second check
+    await _until(lambda: checks)
+    await asyncio.sleep(0.05)
+    assert len(checks) == 1
+    await manager.stop(7, None)
+
+
+def test_time_to_first_packet_is_recorded(monkeypatch):
+    from gamebot.music import voice as voice_mod
+
+    clock = iter([10.0, 10.75, 10.77])
+    monkeypatch.setattr(voice_mod.time, "perf_counter", lambda: next(clock))
+    timing = voice_mod.SendTiming()  # play() starts the clock at 10.0
+    timing.tick()  # the first packet, 750 ms later: FFmpeg started and reached YouTube
+    timing.tick()
+    assert timing.summary()["first_packet_ms"] == 750

@@ -53,6 +53,15 @@ class MusicQueue:
             return self.current
         return None
 
+    def peek_ahead(self, count: int) -> list[Track]:
+        """The next `count` songs after the current one, nearest first (fewer near the end of the queue)."""
+        if self.loop == "track" and self.current is not None:
+            return [self.current]
+        ahead = list(self.upcoming[:count])
+        if len(ahead) < count and self.loop == "queue" and self.current is not None:
+            ahead.append(self.current)  # the queue starts over with this one
+        return ahead[:count]
+
     def cycle_loop(self) -> str:
         self.loop = LOOP_MODES[(LOOP_MODES.index(self.loop) + 1) % len(LOOP_MODES)]
         return self.loop
