@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import io
 import logging
 import os
@@ -35,7 +36,7 @@ from gamebot.music.warp import current_exit, start_tunnel, stop_tunnel, tunnel_e
 from gamebot.music.worker import ExtractWorker, get_worker, set_worker, supported as worker_supported
 from gamebot.music.ytdl import BACKGROUND, RUNS, BotCheckError, TunnelNotReady, deno_path
 from gamebot.music.card import CARD_FILENAME, make_banner, shaping_available
-from gamebot.music.diag import TailBuffer, note, recent, recent_songs, scrub, song
+from gamebot.music.diag import TailBuffer, note, recent, recent_songs, scrub, song, watch_gc
 from gamebot.music.views import (
     LOADING_FINDING,
     LOADING_STARTING,
@@ -81,6 +82,9 @@ ENCRYPTION_WAIT_SECONDS = 1.5
 # With no player in any server for this long, the helper process is stopped to give back its memory
 # (Python with yt-dlp loaded); creating a player starts it again while the first song is looked up.
 HELPER_IDLE_SECONDS = 10 * 60
+# When the restart's busy minutes are over: its long-lived objects are then frozen out of the garbage
+# collector's way (see MusicManager.start_gc_settle).
+GC_SETTLE_SECONDS = 120
 HELPER_CHECK_SECONDS = 60
 ALONE_SECONDS = 120
 NOTICE_SECONDS = 30
@@ -441,7 +445,7 @@ class GuildPlayer:
         timing = getattr(self.voice, "timing", None)
         if isinstance(timing, SendTiming):
             report.update(gaps_over_60ms=timing.big_gaps, gaps_over_200ms=timing.huge_gaps,
-                          max_gap_ms=round(timing.max_gap_ms))
+                          max_gap_ms=round(timing.max_gap_ms), stalls_absorbed=timing.stalls)
         unencrypted = getattr(self.voice, "frames_without_e2ee", None)
         if isinstance(unencrypted, int) and isinstance(before["unencrypted"], int):
             report["unencrypted_frames"] = unencrypted - before["unencrypted"]
@@ -669,6 +673,8 @@ class MusicManager:
         self.last_problem: str | None = None
         self._self_test_task: asyncio.Task | None = None
         self._helper_watch: asyncio.Task | None = None
+        self._gc_task: asyncio.Task | None = None
+        self.gc_pauses = watch_gc()
 
     def start_worker(self) -> None:
         """Set up the helper for background yt-dlp work (Linux/macOS; on Windows it stays in the bot).
@@ -729,6 +735,25 @@ class MusicManager:
         """Start the WARP tunnel for YouTube in the background (skipped when the tools are missing)."""
         start_tunnel(state_dir)
 
+    def start_gc_settle(self, delay: float = GC_SETTLE_SECONDS) -> None:
+        """Once the restart has settled, freeze what it created so later garbage collections stay short.
+
+        What is alive by then (modules, discord.py's caches, yt-dlp) lives as long as the bot, yet every
+        full collection walks through all of it again, holding up every thread, the audio one included.
+        A song in the first minutes after the 5 Dec restart stalled for 2.7 s; long collections are one
+        likely cause (`gc` in /healthz shows how long they take). gc.freeze() moves those objects out of
+        the collector's way. A collection runs first, only while no music plays, so garbage isn't kept.
+        """
+
+        async def run() -> None:
+            await asyncio.sleep(delay)
+            if not self._audio_playing():
+                gc.collect()
+            gc.freeze()
+            log.info("Froze %d long-lived objects out of the garbage collector's way", gc.get_freeze_count())
+
+        self._gc_task = asyncio.create_task(run(), name="gc-settle")
+
     def start_self_test(self, delay: float = 90) -> None:
         async def run() -> None:
             await asyncio.sleep(delay)  # let Discord connect and the first syncs run
@@ -763,6 +788,7 @@ class MusicManager:
             "recent_songs": recent_songs(),
             "cpu": cpu_stats(),
             "memory": self.memory(),
+            "gc": self.gc_pauses.health(),
             "lookups": {"in_bot": RUNS["bot"], "in_helper": RUNS["helper"]},
             "helper": get_worker().health() if get_worker() else {"running": False},
             "card": {"hindi_text_shaping": shaping_available()},
@@ -801,7 +827,7 @@ class MusicManager:
         return True
 
     async def close_all(self, message: str) -> None:
-        for task in (self._self_test_task, self._helper_watch):
+        for task in (self._self_test_task, self._helper_watch, self._gc_task):
             if task and not task.done():
                 task.cancel()
         for guild_id in list(self.players):

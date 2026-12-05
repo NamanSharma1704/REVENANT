@@ -46,6 +46,8 @@ class SendTiming:
         self.huge_gaps = 0
         self.max_gap_ms = 0.0
         self.recent: collections.deque[tuple[float, int]] = collections.deque(maxlen=12)
+        self.stalls = 0  # times the player was this late and resumed at normal pace (see TrackedVoiceClient)
+        self.stalled_ms = 0.0
 
     def tick(self) -> None:
         now = time.perf_counter()
@@ -60,9 +62,15 @@ class SendTiming:
         self.last = now
         self.frames += 1
 
+    def absorbed(self, late_seconds: float) -> None:
+        self.stalls += 1
+        self.stalled_ms += late_seconds * 1000
+
     def summary(self) -> dict[str, Any]:
         return {
             "frames": self.frames,
+            "stalls_absorbed": self.stalls,
+            "stalled_ms": round(self.stalled_ms),
             f"gaps_over_{self.BIG_GAP_MS}ms": self.big_gaps,
             f"gaps_over_{self.HUGE_GAP_MS}ms": self.huge_gaps,
             "max_gap_ms": round(self.max_gap_ms),
@@ -71,7 +79,17 @@ class SendTiming:
 
 
 class TrackedVoiceClient(discord.VoiceClient):
-    """discord.VoiceClient that counts what it sends and how evenly it sends it."""
+    """discord.VoiceClient that counts what it sends and how evenly it sends it.
+
+    It also stops discord.py from rushing after a stall. Its audio player keeps a fixed clock, one
+    packet per 20 ms since the song started; when the server stalls (a CPU squeeze, a garbage
+    collection), it sends every missed packet back to back until it is on time again, and listeners'
+    apps play that burst sped up: on 5 Dec the music audibly went fast after a 2.7 s stall. Moving
+    the clock forward instead turns a stall into a short pause.
+    """
+
+    # Late by more than this (3 packets), the player resumes at normal pace instead of catching up.
+    CATCH_UP_LIMIT = 0.06
 
     def __init__(self, client: discord.Client, channel: discord.abc.Connectable) -> None:
         super().__init__(client, channel)
@@ -95,7 +113,24 @@ class TrackedVoiceClient(discord.VoiceClient):
 
     def send_audio_packet(self, data: bytes, *, encode: bool = True) -> None:  # type: ignore[override]
         self.timing.tick()
+        self._no_catch_up()
         super().send_audio_packet(data, encode=encode)
+
+    def _no_catch_up(self) -> None:
+        """Called by discord.py's AudioPlayer just before it sends packet number `loops`.
+
+        After sending it, the player sleeps until `_start + DELAY * (loops + 2)`: packet k is due at
+        `_start + DELAY * (k + 1)`. If this one is later than CATCH_UP_LIMIT, move `_start` on by the
+        delay, so the next packet waits its normal 20 ms instead of following at once.
+        """
+        player = getattr(self, "_player", None)
+        start, loops, delay = getattr(player, "_start", None), getattr(player, "loops", 0), getattr(player, "DELAY", None)
+        if start is None or not loops or not delay:
+            return
+        late = time.perf_counter() - (start + delay * (loops + 1))
+        if late > self.CATCH_UP_LIMIT:
+            player._start = start + late  # type: ignore[union-attr]
+            self.timing.absorbed(late)
 
     def create_connection_state(self):  # type: ignore[override]
         state = super().create_connection_state()

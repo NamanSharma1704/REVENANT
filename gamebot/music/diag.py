@@ -12,6 +12,7 @@ reveals what anyone played.
 from __future__ import annotations
 
 import collections
+import gc
 import re
 import time
 from typing import Any
@@ -50,6 +51,54 @@ def song(outcome: str, **details: Any) -> None:
 
 def recent_songs() -> list[dict[str, Any]]:
     return list(SONGS)
+
+
+class GcPauses:
+    """How long Python's garbage collections take, as seen on the wall clock.
+
+    A collection holds Python's lock from start to end, so every thread waits for it, discord.py's audio
+    thread included. On a 0.15 CPU a full (generation 2) collection over a big heap can last seconds,
+    which listeners hear as a stall. Collections of SLOW_MS or more are kept with their time.
+    """
+
+    SLOW_MS = 100
+
+    def __init__(self) -> None:
+        self._started: float | None = None
+        self.count = [0, 0, 0]
+        self.max_ms = [0.0, 0.0, 0.0]
+        self.slow: collections.deque[dict[str, Any]] = collections.deque(maxlen=10)
+
+    def __call__(self, phase: str, info: dict[str, Any]) -> None:
+        if phase == "start":
+            self._started = time.perf_counter()
+            return
+        if self._started is None:
+            return
+        ms = (time.perf_counter() - self._started) * 1000
+        self._started = None
+        generation = min(2, max(0, int(info.get("generation", 0))))
+        self.count[generation] += 1
+        self.max_ms[generation] = max(self.max_ms[generation], ms)
+        if ms >= self.SLOW_MS:
+            self.slow.append({"at": _now(), "generation": generation, "ms": round(ms)})
+
+    def health(self) -> dict[str, Any]:
+        return {
+            "collections": {f"gen{n}": self.count[n] for n in range(3)},
+            "max_ms": {f"gen{n}": round(self.max_ms[n]) for n in range(3)},
+            f"slow_over_{self.SLOW_MS}ms": list(self.slow),
+            "frozen_objects": gc.get_freeze_count(),
+        }
+
+
+GC_PAUSES = GcPauses()
+
+
+def watch_gc() -> GcPauses:
+    if GC_PAUSES not in gc.callbacks:
+        gc.callbacks.append(GC_PAUSES)
+    return GC_PAUSES
 
 
 class TailBuffer:

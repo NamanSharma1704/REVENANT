@@ -60,6 +60,7 @@ class Music(commands.Cog):
         self.manager.start_warp(self.bot.settings.database_path.parent / "warp")
         self.manager.start_worker()
         self.manager.start_self_test()
+        self.manager.start_gc_settle()
 
     async def cog_unload(self) -> None:
         self.bot.remove_dynamic_items(ControlButton)

@@ -1003,3 +1003,88 @@ async def test_helper_process_waits_for_the_first_player_instead_of_the_boot(fak
         await manager.stop(3, None)
     finally:
         manager._helper_watch.cancel()
+
+
+# ------------------------------------------------------------------ no rushing after a stall
+
+def _run_player_clock(monkeypatch, *, hook: bool, stall_at=50, stall=2.0, packets=250):
+    """discord.py's AudioPlayer timing, packet by packet, with the process frozen once for `stall` seconds.
+
+    Returns the sleeps between packets and the voice client. The two lines after "discord.py" are
+    the player's own (checked against its source in the next test)."""
+    from gamebot.music import voice as voice_mod
+
+    clock = {"now": 100.0}
+    monkeypatch.setattr(voice_mod.time, "perf_counter", lambda: clock["now"])
+    client = voice_mod.TrackedVoiceClient.__new__(voice_mod.TrackedVoiceClient)
+    client.timing = voice_mod.SendTiming()
+    player = SimpleNamespace(_start=clock["now"], loops=0, DELAY=0.02)
+    client._player = player
+    sleeps = []
+    for k in range(packets):
+        if k == stall_at:
+            clock["now"] += stall  # a CPU squeeze or a long garbage collection
+        if hook:
+            client._no_catch_up()  # what send_audio_packet does before sending
+        player.loops += 1  # discord.py: after play_audio(data)
+        next_time = player._start + player.DELAY * player.loops
+        delay = max(0, player.DELAY + (next_time - clock["now"]))
+        sleeps.append(delay)
+        clock["now"] += delay
+    return sleeps, client
+
+
+def test_after_a_stall_the_audio_goes_on_at_normal_pace(monkeypatch):
+    """On 5 Dec the music went fast after a 2.7 s stall: discord.py sent the missed packets back to back."""
+    rushed, _ = _run_player_clock(monkeypatch, hook=False)
+    assert sum(1 for s in rushed[51:] if s == 0) >= 90  # without the fix: about 100 packets with no wait at all
+    steady, client = _run_player_clock(monkeypatch, hook=True)
+    assert all(abs(s - 0.02) < 1e-6 for s in steady[52:])  # with it: one packet every 20 ms right after the stall
+    summary = client.timing.summary()
+    assert summary["stalls_absorbed"] == 1 and 1900 < summary["stalled_ms"] < 2100
+
+
+def test_small_delays_are_still_caught_up(monkeypatch):
+    sleeps, client = _run_player_clock(monkeypatch, hook=True, stall=0.04)  # 2 packets late: below the limit
+    assert client.timing.summary()["stalls_absorbed"] == 0 and sleeps[50] == 0
+
+
+def test_discord_py_still_paces_audio_the_way_the_fix_expects():
+    """If a discord.py upgrade changes its audio clock, TrackedVoiceClient._no_catch_up must be checked."""
+    import inspect
+
+    from discord.player import AudioPlayer
+
+    source = inspect.getsource(AudioPlayer._do_run)
+    assert "next_time = self._start + self.DELAY * self.loops" in source
+    assert "delay = max(0, self.DELAY + (next_time - time.perf_counter()))" in source
+    assert source.index("play_audio(data") < source.index("self.loops += 1")
+
+
+# ------------------------------------------------------------------ garbage collection pauses
+
+def test_slow_garbage_collections_are_counted(monkeypatch):
+    from gamebot.music import diag
+
+    clock = iter([10.0, 10.002, 20.0, 22.7])
+    monkeypatch.setattr(diag.time, "perf_counter", lambda: next(clock))
+    pauses = diag.GcPauses()
+    pauses("start", {"generation": 0})
+    pauses("stop", {"generation": 0})  # 2 ms: normal
+    pauses("start", {"generation": 2})
+    pauses("stop", {"generation": 2})  # 2.7 s: the kind of stall listeners hear
+    health = pauses.health()
+    assert health["collections"] == {"gen0": 1, "gen1": 0, "gen2": 1}
+    assert health["max_ms"]["gen2"] == 2700 and [p["ms"] for p in health["slow_over_100ms"]] == [2700]
+
+
+async def test_long_lived_objects_are_frozen_once_the_restart_settles(fake_audio, monkeypatch):
+    calls = []
+    fake_gc = SimpleNamespace(collect=lambda: calls.append("collect"), freeze=lambda: calls.append("freeze"),
+                              get_freeze_count=lambda: 123)
+    monkeypatch.setattr(player_mod, "gc", fake_gc)
+    manager = MusicManager(bot=SimpleNamespace(), http=SimpleNamespace())
+    manager.start_gc_settle(delay=0)
+    await _until(lambda: "freeze" in calls)
+    assert calls == ["collect", "freeze"]  # nothing playing: garbage collected first, then frozen
+    assert "gc" in manager.health() and "frozen_objects" in manager.health()["gc"]
