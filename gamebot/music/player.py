@@ -19,7 +19,15 @@ import discord
 
 from gamebot.discord_ui.pagination import send_pages
 from gamebot.http import HttpClient, SourceError
-from gamebot.music.audio import YOUTUBE, check_playback, ffmpeg_options, ffmpeg_path, find_stream, wait_until_ready
+from gamebot.music.audio import (
+    YOUTUBE,
+    check_playback,
+    ffmpeg_options,
+    ffmpeg_path,
+    find_stream,
+    wait_until_ready,
+    widen_pipe,
+)
 from gamebot.music.models import Resolved, Stream, Track
 from gamebot.music.queue import MusicQueue
 from gamebot.music.sources import MusicResolver, spotify_track_artwork
@@ -57,6 +65,13 @@ MAX_RESUMES = 3  # per song, so a stream that keeps dying can't loop forever
 ARTWORK_WAIT_SECONDS = 5
 # discord.py reconnects a dropped voice connection by itself; a song found meanwhile waits this long for it.
 VOICE_RECONNECT_SECONDS = 20
+# Right after joining, Discord's voice encryption (DAVE) may still be setting up; listeners' apps drop
+# frames sent before it is ready, cutting a song's first moments. Wait this long for it at most.
+ENCRYPTION_WAIT_SECONDS = 1.5
+# With no player in any server for this long, the helper process is stopped to give back its memory
+# (Python with yt-dlp loaded); creating a player starts it again while the first song is looked up.
+HELPER_IDLE_SECONDS = 10 * 60
+HELPER_CHECK_SECONDS = 60
 ALONE_SECONDS = 120
 NOTICE_SECONDS = 30
 NO_MENTIONS = discord.AllowedMentions.none()
@@ -313,6 +328,7 @@ class GuildPlayer:
             await self._failed(track, exc)
             return
         process = getattr(source, "_process", None)  # discord.py drops it on cleanup; its exit code tells why audio ended
+        widen_pipe(source)  # more audio waiting in the pipe when the network hiccups
 
         loop = asyncio.get_running_loop()
         playback_error: list[str] = []
@@ -325,6 +341,7 @@ class GuildPlayer:
 
         if self.voice.is_playing() or self.voice.is_paused():
             self.voice.stop()
+        await self._encryption_ready()
         before = self._counters()
         self._ffmpeg = process
         self._started, self._paused_total, self._paused_at = time.monotonic() - start_at, 0.0, None
@@ -417,6 +434,15 @@ class GuildPlayer:
                 # The whole container's CPU while the song played, in % of one core (the free plan allows 15).
                 report["cpu_percent"] = round((cpu_after["used_ms"] - cpu_before["used_ms"]) / (seconds * 10), 1)
         return report
+
+    async def _encryption_ready(self) -> None:
+        """Give Discord's voice encryption a moment to finish setting up before the first frame goes out."""
+        conn = getattr(self.voice, "_connection", None)
+        deadline = time.monotonic() + ENCRYPTION_WAIT_SECONDS
+        while getattr(conn, "dave_protocol_version", 0) and not getattr(conn, "can_encrypt", True):
+            if self.closed or time.monotonic() >= deadline:
+                return  # play anyway: the counters in /healthz show what listeners lost
+            await asyncio.sleep(0.05)
 
     async def _voice_back(self) -> bool:
         """Whether the voice connection is up, giving discord.py a moment to reconnect a dropped one.
@@ -608,6 +634,7 @@ class MusicManager:
         self.self_test: dict[str, Any] = {"ok": None, "status": "waiting"}
         self.last_problem: str | None = None
         self._self_test_task: asyncio.Task | None = None
+        self._helper_watch: asyncio.Task | None = None
 
     def start_worker(self) -> None:
         """Start the helper process for background yt-dlp work (Linux/macOS; on Windows it stays in the bot)."""
@@ -623,6 +650,31 @@ class MusicManager:
                 log.warning("The yt-dlp helper process did not start", exc_info=True)
 
         asyncio.create_task(warm_up(), name="extract-worker-warm-up")
+        self._helper_watch = asyncio.create_task(self._park_idle_helper(), name="extract-worker-idle")
+
+    async def _park_idle_helper(self) -> None:
+        idle_since: float | None = None
+        while True:
+            await asyncio.sleep(HELPER_CHECK_SECONDS)
+            worker = get_worker()
+            if worker is None or self.players or not worker.idle:
+                idle_since = None
+                continue
+            idle_since = idle_since or time.monotonic()
+            if time.monotonic() - idle_since >= HELPER_IDLE_SECONDS and await worker.park():
+                log.info("No music for %d minutes: parked the yt-dlp helper process", HELPER_IDLE_SECONDS // 60)
+                idle_since = None
+
+    def _wake_helper(self) -> None:
+        """Start a parked helper now, while the first song is looked up (nothing plays, so it isn't rationed)."""
+        worker = get_worker()
+        if worker is not None and worker.pid is None:
+
+            async def wake() -> None:
+                with contextlib.suppress(Exception):
+                    await worker.ping()
+
+            asyncio.create_task(wake(), name="extract-worker-wake")
 
     def _audio_playing(self) -> bool:
         return any(p.voice is not None and p.voice.is_playing() for p in list(self.players.values()))
@@ -703,6 +755,7 @@ class MusicManager:
         player = self.get(guild.id)
         if player is None:
             player = self.players[guild.id] = GuildPlayer(self, guild)
+            self._wake_helper()
         return player
 
     async def stop(self, guild_id: int, message: str | None) -> bool:
@@ -713,8 +766,9 @@ class MusicManager:
         return True
 
     async def close_all(self, message: str) -> None:
-        if self._self_test_task and not self._self_test_task.done():
-            self._self_test_task.cancel()
+        for task in (self._self_test_task, self._helper_watch):
+            if task and not task.done():
+                task.cancel()
         for guild_id in list(self.players):
             await self.stop(guild_id, message)
         await stop_tunnel()

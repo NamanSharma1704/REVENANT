@@ -72,6 +72,13 @@ APP_ORDER: tuple[tuple[str, ...] | None, ...] = (("visionos",), None, ("ios_prod
 READ_RATE = 1.5
 READ_HEAD_START_SECONDS = 3
 OGG_PAGE_MICROSECONDS = 20_000
+# The pipe from FFmpeg to discord.py is the audio's only buffer. Linux gives it 64 KiB, 3 to 4 s of
+# YouTube Opus, and FFmpeg's pacing keeps it about full, so a network hiccup longer than that was heard.
+# 256 KiB holds 13 to 16 s. (A bigger head start couldn't help: it would only overflow the small pipe.)
+PIPE_BYTES = 256 * 1024
+# libopus effort (0 to 10, FFmpeg's default 10) for songs that must be re-encoded from AAC: 5 takes
+# noticeably less CPU for a difference that is hard to hear at 128 kbps. Opus songs are copied untouched.
+REENCODE_EFFORT = 5
 # When YouTube refuses the server outright, leave it alone for a while instead of deepening the block.
 YOUTUBE_COOLDOWN_SECONDS = 5 * 60
 # A YouTube Music result this much longer or shorter than the original is probably another version.
@@ -458,14 +465,31 @@ def ffmpeg_options(stream: Stream, *, start: float = 0.0) -> dict[str, Any]:
     if stream.headers:
         header_block = "".join(f"{k}: {v}\r\n" for k, v in stream.headers.items())
         before += " -headers " + shlex.quote(header_block)
+    # -loglevel error: with pacing FFmpeg notes "Resumed reading ... after a lag" about every 0.7 s
+    # (it is simply ahead of playback, waiting); at discord.py's default level that floods the logs.
+    options = f"-vn -page_duration {OGG_PAGE_MICROSECONDS} -loglevel error"
+    if not stream.is_opus:
+        # Output options come after discord.py's own "-c:a libopus", so this reaches the encoder. FFmpeg's
+        # AAC decoder and libopus are single-threaded already, so -threads would change nothing.
+        options += f" -compression_level {REENCODE_EFFORT}"
     return {
         "before_options": before,
-        # -loglevel error: with pacing FFmpeg notes "Resumed reading ... after a lag" about every 0.7 s
-        # (it is simply ahead of playback, waiting); at discord.py's default level that floods the logs.
-        "options": f"-vn -page_duration {OGG_PAGE_MICROSECONDS} -loglevel error",
+        "options": options,
         "codec": "copy" if stream.is_opus else None,
         "bitrate": 128,
     }
+
+
+def widen_pipe(source: Any) -> bool:
+    """Give a discord.FFmpegOpusAudio's output pipe PIPE_BYTES (Linux). False where that isn't possible."""
+    stdout = getattr(source, "_stdout", None)
+    try:
+        import fcntl
+
+        fcntl.fcntl(stdout.fileno(), getattr(fcntl, "F_SETPIPE_SZ", 1031), PIPE_BYTES)
+    except (ImportError, AttributeError, OSError, ValueError):
+        return False  # Windows and macOS (local runs), or the system's pipe limit is lower
+    return True
 
 
 SELF_TEST_TRACK = ("Never Gonna Give You Up", "Rick Astley", 213.0)

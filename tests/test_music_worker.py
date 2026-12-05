@@ -116,3 +116,30 @@ async def test_pacing_limits_the_helper_while_audio_plays():
     assert helper.paced_seconds > 0.5 and time.monotonic() - started < 3
     minutes, seconds = usage.split(":")[-2:] if ":" in usage else ("0", "0")
     assert int(minutes) * 60 + float(seconds) < 0.5  # far less than the second it wanted
+
+
+async def test_an_idle_helper_can_be_parked_and_comes_back_on_the_next_request():
+    """Plan 2.4: parking frees the process's memory; the helper still works afterwards."""
+    helper = worker.ExtractWorker(lambda: False)
+    try:
+        assert await helper.ping(timeout=120)
+        first = helper.pid
+        assert first is not None and helper.idle
+        assert await helper.park() is True
+        assert helper.pid is None and not helper.health()["running"] and helper.health()["parked_when_idle"] == 1
+        assert await helper.park() is False  # nothing left to stop
+        assert await helper.ping(timeout=120)  # the next request starts a new process
+        assert helper.pid not in (None, first) and helper.health()["restarts"] == 0  # parked, not crashed
+    finally:
+        await helper.stop()
+
+
+async def test_a_busy_helper_is_never_parked():
+    helper = worker.ExtractWorker(lambda: False)
+    try:
+        assert await helper.ping(timeout=120)
+        helper._pending[99] = asyncio.get_running_loop().create_future()  # a lookup in flight
+        assert not helper.idle and await helper.park() is False and helper.pid is not None
+        helper._pending.clear()
+    finally:
+        await helper.stop()

@@ -13,6 +13,9 @@ SIGSTOP and resuming it with SIGCONT. Bot plus helper then stay under the
 limit, so the host never has to freeze the audio. The helper runs at full
 speed when nothing is playing. Pausing needs POSIX signals, so on Windows
 (local development) background work simply stays in the bot.
+
+With no music anywhere for a while, the process is parked (stopped) to give
+its memory back, and started again when someone uses /play (see park).
 """
 
 from __future__ import annotations
@@ -60,6 +63,7 @@ class ExtractWorker:
         self.requests = 0
         self.paced_seconds = 0.0
         self.restarts = 0
+        self.parks = 0  # times it was stopped for being idle (see park)
 
     # ------------------------------------------------------------ lifecycle
 
@@ -95,6 +99,37 @@ class ExtractWorker:
             self._reader.cancel()
         self._fail_pending("the helper process stopped")
 
+    async def park(self) -> bool:
+        """Stop the process while it has nothing to do, to free its memory (a Python with yt-dlp loaded).
+
+        Unlike stop(), the helper stays usable: the next request starts a new process, and the pacer
+        thread keeps running for it. False when there was nothing to stop or work is in flight.
+        """
+        async with self._start_lock:  # no request can start a new process halfway through this
+            proc = self._proc
+            if self._pending or proc is None or proc.returncode is not None:
+                return False
+            self._proc = None
+            if supported():
+                self._signal(proc.pid, signal.SIGCONT)  # a paused process can't exit
+            proc.terminate()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(proc.wait(), 5)
+            if proc.returncode is None:
+                proc.kill()
+            reader, self._reader = self._reader, None
+            if reader is not None:
+                reader.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await reader  # its cleanup runs now, not later against a new process's requests
+            self.parks += 1
+            return True
+
+    @property
+    def idle(self) -> bool:
+        """Running with nothing to do: worth parking."""
+        return self.pid is not None and not self._pending
+
     async def ping(self, timeout: float = 60) -> bool:
         reply = await self._request({"ping": True}, timeout)
         return bool(reply.get("ok"))
@@ -126,6 +161,7 @@ class ExtractWorker:
             "requests": self.requests,
             "paced_seconds": round(self.paced_seconds, 1),
             "restarts": self.restarts,
+            "parked_when_idle": self.parks,
         }
 
     # ------------------------------------------------------------ requests

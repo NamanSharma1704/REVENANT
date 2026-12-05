@@ -787,3 +787,103 @@ async def test_a_restarting_tunnel_stops_the_player_with_its_own_message(fake_au
 
     await _until(told)
     assert fake_audio == ["one"] and diag.recent()[-1]["kind"] == "tunnel not ready"
+
+
+# ------------------------------------------------------------------ Plan phase 2
+
+def test_only_re_encoded_songs_get_the_lighter_encoder_setting():
+    from gamebot.music.audio import ffmpeg_options
+
+    aac = shlex.split(ffmpeg_options(Stream(url="u", is_opus=False))["options"])
+    opus = shlex.split(ffmpeg_options(Stream(url="u", is_opus=True))["options"])
+    assert aac[aac.index("-compression_level") + 1] == "5" and "-compression_level" not in opus
+
+
+def test_ffmpeg_pipe_is_widened_where_linux_allows_it():
+    import os
+    import sys
+
+    from gamebot.music.audio import PIPE_BYTES, widen_pipe
+
+    assert widen_pipe(SimpleNamespace()) is False  # no pipe at all
+    read_end, write_end = os.pipe()
+    try:
+        with os.fdopen(read_end, "rb") as stdout:
+            widened = widen_pipe(SimpleNamespace(_stdout=stdout))
+            if sys.platform.startswith("linux"):
+                import fcntl
+
+                assert widened and fcntl.fcntl(stdout.fileno(), getattr(fcntl, "F_GETPIPE_SZ", 1032)) >= PIPE_BYTES
+            else:
+                assert widened is False  # Windows and macOS: left as it is
+    finally:
+        os.close(write_end)
+
+
+async def test_first_frame_waits_briefly_for_voice_encryption(fake_audio):
+    voice = FakeVoice()
+    voice._connection = SimpleNamespace(dave_protocol_version=1, can_encrypt=False)
+    manager, player = _player(voice)
+    player.queue.add(_tracks("one", duration=5))
+    player.ensure_running()
+    await asyncio.sleep(0.3)
+    assert voice.played == []  # encryption still setting up
+    voice._connection.can_encrypt = True
+    await _until(lambda: voice.played == ["stream:one"], timeout=1)
+    await manager.stop(1, None)
+
+
+async def test_encryption_that_never_gets_ready_does_not_block_the_song(fake_audio, monkeypatch):
+    monkeypatch.setattr(player_mod, "ENCRYPTION_WAIT_SECONDS", 0.1)
+    voice = FakeVoice()
+    voice._connection = SimpleNamespace(dave_protocol_version=1, can_encrypt=False)
+    manager, player = _player(voice)
+    player.queue.add(_tracks("one", duration=5))
+    player.ensure_running()
+    await _until(lambda: voice.played == ["stream:one"], timeout=1)
+    await manager.stop(1, None)
+
+
+class FakeHelper:
+    def __init__(self, idle=True):
+        self.parked, self.pinged, self._idle, self.pid = 0, 0, idle, 1234
+
+    @property
+    def idle(self):
+        return self._idle and self.pid is not None
+
+    async def park(self):
+        self.parked += 1
+        self.pid = None
+        return True
+
+    async def ping(self):
+        self.pinged += 1
+        self.pid = 5678
+        return True
+
+    def health(self):
+        return {"running": self.pid is not None}
+
+
+async def test_the_helper_is_parked_only_when_no_server_has_music(fake_audio, monkeypatch):
+    from gamebot.music import worker as worker_mod
+
+    helper = FakeHelper()
+    monkeypatch.setattr(worker_mod, "_WORKER", helper)
+    monkeypatch.setattr(player_mod, "HELPER_CHECK_SECONDS", 0.02)
+    monkeypatch.setattr(player_mod, "HELPER_IDLE_SECONDS", 0.05)
+    voice = FakeVoice()
+    manager, player = _player(voice)  # a server with a player: keep the helper
+    watch = asyncio.create_task(manager._park_idle_helper())
+    try:
+        await asyncio.sleep(0.2)
+        assert helper.parked == 0
+        await manager.stop(1, None)
+        await _until(lambda: helper.parked == 1, timeout=1)
+        guild = SimpleNamespace(id=2, voice_client=None, me=SimpleNamespace(id=99), get_member=lambda uid: None)
+        manager.get_or_create(guild)  # someone used /play: wake it while the song is looked up
+        await _until(lambda: helper.pinged == 1, timeout=1)
+        await manager.stop(2, None)
+    finally:
+        watch.cancel()
