@@ -1108,3 +1108,79 @@ async def test_long_lived_objects_are_frozen_once_the_restart_settles(fake_audio
     await _until(lambda: "freeze" in calls)
     assert calls == ["collect", "freeze"]  # nothing playing: garbage collected first, then frozen
     assert "gc" in manager.health() and "frozen_objects" in manager.health()["gc"]
+
+
+# ------------------------------------------------------------------ no notification for every song
+
+class ChannelWithHistory(FakeChannel):
+    """A channel whose newest message can be read, like Discord's (one request per song)."""
+
+    def __init__(self, can_read_history=True):
+        super().__init__()
+        self.newest_id, self.can_read_history, self._ids = None, can_read_history, iter(range(1000, 2000))
+
+    async def send(self, content=None, **kwargs):
+        message = await super().send(content, **kwargs)
+        message.id = next(self._ids)
+        self.newest_id = message.id
+        return message
+
+    def someone_writes(self):
+        self.newest_id = next(self._ids)
+
+    async def history(self, limit):
+        if not self.can_read_history:
+            raise discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "Missing Access")
+        if self.newest_id is not None:
+            yield SimpleNamespace(id=self.newest_id)
+
+
+async def test_next_song_edits_the_card_instead_of_posting_a_new_one(fake_audio):
+    """A new message for every song notified the channel each time; an edit notifies nobody."""
+    voice = FakeVoice()
+    manager, player = _player(voice)
+    player.channel = ChannelWithHistory()
+    player.queue.add(_tracks("one", "two", duration=5))
+    player.ensure_running()
+    await _until(lambda: voice.played == ["stream:one", "stream:two"])
+    cards = player.channel.sent
+    assert len(cards) == 1 and not cards[0].deleted  # one card, edited for the second song
+    assert cards[0].kwargs.get("silent") is True  # and even the first one was posted silently
+    assert any("two" in card_parts(e["view"])[0] for e in cards[0].edits if e.get("view"))
+    await manager.stop(1, None)
+
+
+async def test_after_people_chat_the_card_moves_down_silently(fake_audio):
+    voice = FakeVoice(play_seconds=0.2)
+    manager, player = _player(voice)
+    player.channel = ChannelWithHistory()
+    player.queue.add(_tracks("one", "two", duration=5))
+    player.ensure_running()
+    await _until(lambda: voice.played == ["stream:one"])
+    player.channel.someone_writes()  # the card is no longer at the bottom
+    await _until(lambda: voice.played == ["stream:one", "stream:two"])
+    first, second = player.channel.sent
+    assert first.deleted and second.kwargs.get("silent") is True
+    await manager.stop(1, None)
+
+
+async def test_without_reading_history_the_card_is_simply_edited(fake_audio):
+    voice = FakeVoice()
+    manager, player = _player(voice)
+    player.channel = ChannelWithHistory(can_read_history=False)
+    player.queue.add(_tracks("one", "two", duration=5))
+    player.ensure_running()
+    await _until(lambda: voice.played == ["stream:one", "stream:two"])
+    assert len(player.channel.sent) == 1
+    await manager.stop(1, None)
+
+
+async def test_skip_notices_are_silent(fake_audio):
+    voice = FakeVoice()
+    manager, player = _player(voice)
+    player.queue.add(_tracks("broken", "fine", duration=5))
+    player.ensure_running()
+    await _until(lambda: any("Skipped" in (m.kwargs.get("content") or "") for m in player.channel.sent))
+    notice = next(m for m in player.channel.sent if "Skipped" in (m.kwargs.get("content") or ""))
+    assert notice.kwargs.get("silent") is True
+    await manager.stop(1, None)

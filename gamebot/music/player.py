@@ -603,23 +603,52 @@ class GuildPlayer:
     # ------------------------------------------------------------ the card
 
     async def _post_panel(self) -> None:
-        """Post the card for a new song at the bottom of the channel, replacing the previous one."""
+        """Show the card for a new song without notifying anyone.
+
+        A fresh card for every song notified the channel each time. Now the card is edited in place
+        while it is still the newest message in its channel (an edit notifies nobody). When people have
+        written since, it moves back to the bottom as a silent message (no push or desktop notification)
+        and the old one is removed.
+        """
         if self.channel is None or self.queue.current is None:
             return
         track = self.queue.current
         files = [discord.File(io.BytesIO(track.banner), filename=CARD_FILENAME)] if track.banner else []
         view = self.render(banner=bool(files))
-        old, self.panel = self.panel, None
-        if old is not None:
+        old = self.panel
+        if old is not None and await self._card_is_newest(old):
             try:
+                await old.edit(view=view, attachments=files, allowed_mentions=NO_MENTIONS)
+                self._banner_on_panel = bool(files)
+                return
+            except discord.HTTPException as exc:  # deleted meanwhile, for example: post a new one
+                log.debug("Music card edit failed, posting a new one: %s", exc)
+                files = [discord.File(io.BytesIO(track.banner), filename=CARD_FILENAME)] if track.banner else []
+        self.panel = None
+        if old is not None:
+            with contextlib.suppress(discord.HTTPException):
                 await old.delete()
-            except discord.HTTPException:
-                pass
         try:
-            self.panel = await self.channel.send(view=view, files=files, allowed_mentions=NO_MENTIONS)
+            self.panel = await self.channel.send(view=view, files=files, allowed_mentions=NO_MENTIONS, silent=True)
             self._banner_on_panel = bool(files)
         except discord.HTTPException as exc:
             log.warning("Cannot post the music card in guild %s: %s", self.guild.id, exc)
+
+    async def _card_is_newest(self, card: discord.Message) -> bool:
+        """Whether nothing was written in the channel after the card.
+
+        One small request per song: the bot doesn't receive message events, which would cost CPU the
+        audio needs. Without the right to read history it keeps editing the card where it is.
+        """
+        history = getattr(self.channel, "history", None)
+        if history is None:
+            return False
+        try:
+            async for newest in history(limit=1):
+                return newest.id == card.id
+        except discord.HTTPException:
+            return True
+        return False
 
     async def _update_panel(self) -> None:
         if self.panel is None or self.queue.current is None:
@@ -659,7 +688,7 @@ class GuildPlayer:
         if self.channel is None:
             return
         try:
-            await self.channel.send(text[:1900], delete_after=NOTICE_SECONDS, allowed_mentions=NO_MENTIONS)
+            await self.channel.send(text[:1900], delete_after=NOTICE_SECONDS, allowed_mentions=NO_MENTIONS, silent=True)
         except discord.HTTPException:
             pass
 
