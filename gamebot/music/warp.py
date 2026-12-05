@@ -169,6 +169,12 @@ class WarpTunnel:
         self._task: asyncio.Task | None = None
         self._proc: asyncio.subprocess.Process | None = None
 
+    @property
+    def pid(self) -> int | None:
+        """wireproxy's process id while it runs (for its memory in /healthz)."""
+        proc = self._proc
+        return proc.pid if proc is not None and proc.returncode is None else None
+
     @staticmethod
     def tools() -> tuple[str, str] | None:
         wgcf, wireproxy = shutil.which("wgcf"), shutil.which("wireproxy")
@@ -427,6 +433,10 @@ async def switch_exit(from_family: str | None, reason: str) -> bool:
 async def recheck_tunnel(reason: str) -> bool:
     """A YouTube request stalled: see WarpTunnel.recheck. False when there is no tunnel (requests go direct)."""
     return await TUNNEL.recheck(reason) if TUNNEL is not None else False
+
+
+def tunnel_pid() -> int | None:
+    return TUNNEL.pid if TUNNEL is not None else None
 
 
 def tunnel_status() -> dict[str, Any]:

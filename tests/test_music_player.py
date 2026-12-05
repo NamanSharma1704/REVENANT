@@ -515,6 +515,84 @@ def test_cpu_stats_are_optional():
     assert stats is None or "throttled_periods" in stats
 
 
+MB = 1024 * 1024
+
+
+def test_container_memory_from_cgroup_v2(tmp_path):
+    from gamebot.music.voice import memory_stats
+
+    (tmp_path / "memory.current").write_text(f"{300 * MB}\n")
+    (tmp_path / "memory.max").write_text(f"{512 * MB}\n")
+    (tmp_path / "memory.peak").write_text(f"{410 * MB}\n")
+    (tmp_path / "memory.stat").write_text(f"anon {250 * MB}\nfile {40 * MB}\nkernel 123\n")
+    (tmp_path / "memory.events").write_text("low 0\nhigh 0\nmax 4\noom 1\noom_kill 1\n")
+    assert memory_stats(tmp_path) == {"limit_mb": 512, "used_mb": 300, "peak_mb": 410, "anon_mb": 250,
+                                      "file_mb": 40, "oom_kills": 1}
+    (tmp_path / "memory.max").write_text("max\n")
+    assert memory_stats(tmp_path)["limit_mb"] is None
+
+
+def test_container_memory_from_cgroup_v1(tmp_path):
+    from gamebot.music.voice import memory_stats
+
+    v1 = tmp_path / "memory"
+    v1.mkdir()
+    (v1 / "memory.usage_in_bytes").write_text(f"{200 * MB}\n")
+    (v1 / "memory.limit_in_bytes").write_text(f"{512 * MB}\n")
+    (v1 / "memory.max_usage_in_bytes").write_text(f"{350 * MB}\n")
+    (v1 / "memory.stat").write_text(f"cache {30 * MB}\nrss {150 * MB}\ntotal_cache {30 * MB}\ntotal_rss {160 * MB}\n")
+    assert memory_stats(tmp_path) == {"limit_mb": 512, "used_mb": 200, "peak_mb": 350, "anon_mb": 160, "file_mb": 30}
+    assert memory_stats(tmp_path / "nothing-here") is None  # Windows, macOS: no cgroups
+
+
+def test_process_memory(tmp_path):
+    from gamebot.music.voice import process_memory_mb
+
+    (tmp_path / "42").mkdir()
+    (tmp_path / "42" / "status").write_text("Name:\twireproxy\nVmPeak:\t  40000 kB\nVmRSS:\t   21504 kB\n")
+    assert process_memory_mb(42, tmp_path) == 21
+    assert process_memory_mb(43, tmp_path) is None and process_memory_mb(None, tmp_path) is None
+
+
+async def test_health_shows_memory_and_where_lookups_ran(fake_audio):
+    voice = FakeVoice()
+    manager, player = _player(voice)
+    health = manager.health()
+    assert set(health["memory"]) == {"container", "processes_mb"}
+    assert set(health["memory"]["processes_mb"]) == {"bot", "helper", "wireproxy", "ffmpeg"}
+    assert set(health["lookups"]) == {"in_bot", "in_helper"}
+    await manager.stop(1, None)
+
+
+async def test_song_entry_shows_cpu_and_lookups_in_the_bot_while_it_played(fake_audio, monkeypatch):
+    """What the stutter test reads: a /play lookup in the bot during a song, and the CPU squeeze it caused."""
+    import itertools
+
+    from gamebot.music import diag
+    from gamebot.music.ytdl import RUNS
+
+    readings = itertools.count()
+
+    def fake_cpu():
+        n = next(readings)  # first read at the song's start, second at its end
+        return {"cpu_limit": 0.15, "periods": 100 + n * 50, "throttled_periods": 7 + n * 3,
+                "throttled_ms": n * 40, "used_ms": 1000 + n * 30}
+
+    monkeypatch.setattr(player_mod, "cpu_stats", fake_cpu)
+    diag.SONGS.clear()
+    voice = FakeVoice(play_seconds=0.3)
+    manager, player = _player(voice)
+    player.queue.add(_tracks("one", duration=5))
+    player.ensure_running()
+    await _until(lambda: voice.played)
+    RUNS["bot"] += 1  # someone used /play with a song name while this one played
+    await _until(lambda: diag.recent_songs())
+    entry = diag.recent_songs()[-1]
+    assert entry["outcome"] == "finished" and entry["bot_lookups"] == 1 and entry["throttled_periods"] == 3
+    assert 0 < entry["cpu_percent"] < 100
+    await manager.stop(1, None)
+
+
 async def test_a_song_cut_off_midway_continues_where_it_stopped(fake_audio, monkeypatch):
     """YouTube sometimes refuses a stream partway (FFmpeg exits early): the song resumes with a fresh link."""
     from gamebot.music import diag

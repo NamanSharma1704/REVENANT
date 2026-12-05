@@ -47,6 +47,10 @@ MAX_PARALLEL = 2
 YOUTUBE_SOCKET_TIMEOUT = 8
 SOCKET_TIMEOUT = 15
 _slots: asyncio.Semaphore | None = None
+# yt-dlp runs since start, by where they ran: "bot" (a thread in the bot, competing with the audio thread
+# for the CPU and Python's lock) or "helper" (the rationed process). Each song in /healthz counts the bot's
+# runs while it played: /play lookups made during a song land there.
+RUNS = {"bot": 0, "helper": 0}
 
 
 AUTO = "auto"  # proxy argument: the WARP tunnel for YouTube, direct for everything else
@@ -159,8 +163,10 @@ async def ytdl_extract(
     try:
         if helper is not None:
             # Background work (the next song) runs in the rationed helper so playing audio isn't starved.
+            RUNS["helper"] += 1
             return await helper.extract(url, opts)
         async with _slots:
+            RUNS["bot"] += 1
             return await asyncio.to_thread(_extract, url, opts)
     except (WorkerError, yt_dlp.utils.DownloadError) as exc:
         text = str(exc)  # checked whole: _clean() keeps only the first 300 characters

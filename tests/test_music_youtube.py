@@ -461,3 +461,27 @@ async def test_a_stall_is_recognised_even_when_the_error_is_long(monkeypatch):
     with pytest.raises(ytdl.StalledError) as caught:
         await ytdl.ytdl_extract("ytsearch1:x", flat=True)
     assert len(str(caught.value)) <= 300 and audio._is_transient(caught.value)
+
+
+async def test_lookups_are_counted_by_where_they_ran(monkeypatch):
+    async def tunnel():
+        return PROXY
+
+    class Helper:
+        async def extract(self, url, opts):
+            return {}
+
+    monkeypatch.setattr(ytdl, "youtube_proxy", tunnel)
+    monkeypatch.setattr(ytdl, "_extract", lambda url, opts: {})
+    monkeypatch.setattr(ytdl, "get_worker", lambda: Helper())
+    monkeypatch.setattr(ytdl, "RUNS", {"bot": 0, "helper": 0})
+    await ytdl.ytdl_extract("ytsearch1:x", flat=True)  # e.g. /play: in the bot
+
+    async def prefetch():
+        ytdl.BACKGROUND.set(True)  # like the player's next-song task
+        await ytdl.ytdl_extract("https://www.youtube.com/watch?v=next", audio=True)
+
+    import asyncio
+
+    await asyncio.create_task(prefetch())
+    assert ytdl.RUNS == {"bot": 1, "helper": 1}

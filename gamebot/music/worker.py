@@ -114,6 +114,10 @@ class ExtractWorker:
             raise WorkerError(reply.get("error") or "the helper process failed")
         return reply.get("info") or {}
 
+    @property
+    def pid(self) -> int | None:
+        return self._proc.pid if self._proc is not None and self._proc.returncode is None else None
+
     def health(self) -> dict[str, Any]:
         running = self._proc is not None and self._proc.returncode is None
         return {

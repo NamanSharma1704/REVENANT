@@ -200,6 +200,74 @@ def cpu_stats() -> dict[str, Any] | None:
     return None
 
 
+def _keyed(path: Path) -> dict[str, int]:
+    """A cgroup file of "name number" lines."""
+    out = {}
+    for line in path.read_text().splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].isdigit():
+            out[parts[0]] = int(parts[1])
+    return out
+
+
+def _mb(value: int | str) -> int:
+    return int(value) // (1024 * 1024)
+
+
+def memory_stats(root: Path = Path("/sys/fs/cgroup")) -> dict[str, Any] | None:
+    """The whole container's memory against its limit (Linux cgroups; None elsewhere).
+
+    The bot's own memory_mb leaves out the helper, wireproxy and FFmpeg. `anon_mb` is what the
+    processes really hold; `file_mb` is file cache the kernel drops before it runs out. `oom_kills`
+    counts processes the kernel killed for memory (a helper or FFmpeg can die that way while the
+    bot itself keeps running).
+    """
+    try:
+        if (root / "memory.current").exists():  # cgroup v2
+            limit = (root / "memory.max").read_text().strip()
+            stat = _keyed(root / "memory.stat")
+            info: dict[str, Any] = {
+                "limit_mb": None if limit == "max" else _mb(limit),
+                "used_mb": _mb((root / "memory.current").read_text().strip()),
+                "peak_mb": _mb((root / "memory.peak").read_text().strip()) if (root / "memory.peak").exists() else None,
+                "anon_mb": _mb(stat.get("anon", 0)),
+                "file_mb": _mb(stat.get("file", 0)),
+            }
+            if (root / "memory.events").exists():
+                info["oom_kills"] = _keyed(root / "memory.events").get("oom_kill", 0)
+            return info
+        v1 = root / "memory"
+        if (v1 / "memory.usage_in_bytes").exists():
+            limit_bytes = int((v1 / "memory.limit_in_bytes").read_text())
+            stat = _keyed(v1 / "memory.stat")
+            info = {
+                "limit_mb": None if limit_bytes >= 1 << 60 else _mb(limit_bytes),  # "no limit" is a huge number
+                "used_mb": _mb((v1 / "memory.usage_in_bytes").read_text().strip()),
+                "peak_mb": _mb((v1 / "memory.max_usage_in_bytes").read_text().strip()),
+                "anon_mb": _mb(stat.get("total_rss", stat.get("rss", 0))),
+                "file_mb": _mb(stat.get("total_cache", stat.get("cache", 0))),
+            }
+            if (v1 / "memory.oom_control").exists():
+                info["oom_kills"] = _keyed(v1 / "memory.oom_control").get("oom_kill", 0)
+            return info
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def process_memory_mb(pid: int | None, proc: Path = Path("/proc")) -> int | None:
+    """Resident memory of one process (Linux; None elsewhere or when it is gone)."""
+    if not pid:
+        return None
+    try:
+        for line in (proc / str(pid) / "status").read_text(encoding="ascii", errors="replace").splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
 def without_ids(text: str | None) -> str | None:
     """An error message with video ids and links removed (so /healthz never reveals what was played)."""
     if not text:

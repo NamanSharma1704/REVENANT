@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import io
 import logging
+import os
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -22,13 +23,22 @@ from gamebot.music.audio import YOUTUBE, check_playback, ffmpeg_options, ffmpeg_
 from gamebot.music.models import Stream, Track
 from gamebot.music.queue import MusicQueue
 from gamebot.music.sources import MusicResolver, spotify_track_artwork
-from gamebot.music.warp import start_tunnel, stop_tunnel, tunnel_status
+from gamebot.music.warp import start_tunnel, stop_tunnel, tunnel_pid, tunnel_status
 from gamebot.music.worker import ExtractWorker, get_worker, set_worker, supported as worker_supported
-from gamebot.music.ytdl import BACKGROUND, BotCheckError, deno_path
+from gamebot.music.ytdl import BACKGROUND, RUNS, BotCheckError, deno_path
 from gamebot.music.card import CARD_FILENAME, make_banner, shaping_available
 from gamebot.music.diag import TailBuffer, note, recent, recent_songs, scrub, song
 from gamebot.music.views import banner_text, finished_card, player_card, queue_pages
-from gamebot.music.voice import SendTiming, TrackedVoiceClient, VoiceLog, cpu_stats, voice_diagnostics, without_ids
+from gamebot.music.voice import (
+    SendTiming,
+    TrackedVoiceClient,
+    VoiceLog,
+    cpu_stats,
+    memory_stats,
+    process_memory_mb,
+    voice_diagnostics,
+    without_ids,
+)
 
 if TYPE_CHECKING:
     from discord.ext import commands
@@ -69,6 +79,7 @@ class GuildPlayer:
         self.loading = False
         self.closed = False
         self.stream: Stream | None = None  # what is playing now
+        self._ffmpeg: Any = None  # FFmpeg's process while it plays (for its memory in /healthz)
         self._task: asyncio.Task | None = None
         self._wake = asyncio.Event()
         self._done = asyncio.Event()
@@ -314,12 +325,14 @@ class GuildPlayer:
 
         if self.voice.is_playing() or self.voice.is_paused():
             self.voice.stop()
-        unencrypted_before = getattr(self.voice, "frames_without_e2ee", 0)
+        before = self._counters()
+        self._ffmpeg = process
         self._started, self._paused_total, self._paused_at = time.monotonic() - start_at, 0.0, None
         try:
             self.voice.play(source, after=after)
         except discord.ClientException as exc:  # disconnected in the meantime
             source.cleanup()
+            self._ffmpeg = None
             song("could not play", waited_s=waited)
             await self._failed(track, exc)
             return
@@ -332,6 +345,7 @@ class GuildPlayer:
             self._ticker = None
             position = self.elapsed  # seconds into the song
             self._started = 0.0
+            self._ffmpeg = None
 
         reason = ffmpeg_errors.last_line() or (playback_error[0][:200] if playback_error else "")
         total = stream.duration or track.duration
@@ -344,7 +358,7 @@ class GuildPlayer:
             "opus": stream.is_opus,
             "ffmpeg_exit": getattr(process, "returncode", None),
             "error": scrub(reason) or None,
-            **self._send_report(unencrypted_before),
+            **self._since(before),
         }
         if self._skip or self.closed:
             if not self.closed:
@@ -373,15 +387,35 @@ class GuildPlayer:
             song("finished", **report)
         self._failures = 0
 
-    def _send_report(self, unencrypted_before: Any) -> dict[str, Any]:
-        """How evenly this song's audio went out, and how much of it listeners' apps had to drop."""
-        report: dict[str, Any] = {}
+    def _counters(self) -> dict[str, Any]:
+        """Running totals at the start of a song; _since() turns them into what happened while it played."""
+        return {
+            "at": time.monotonic(),
+            "unencrypted": getattr(self.voice, "frames_without_e2ee", None),
+            "cpu": cpu_stats(),
+            "bot_runs": RUNS["bot"],
+        }
+
+    def _since(self, before: dict[str, Any]) -> dict[str, Any]:
+        """For the song's /healthz entry: how evenly its audio went out, what listeners' apps had to drop,
+        how hard the container's CPU was squeezed, and how many yt-dlp lookups ran inside the bot meanwhile
+        (a /play during the song). Together they show whether a lookup in the bot makes the audio stutter.
+        """
+        report: dict[str, Any] = {"bot_lookups": RUNS["bot"] - before["bot_runs"]}
         timing = getattr(self.voice, "timing", None)
         if isinstance(timing, SendTiming):
-            report.update(gaps_over_200ms=timing.huge_gaps, max_gap_ms=round(timing.max_gap_ms))
+            report.update(gaps_over_60ms=timing.big_gaps, gaps_over_200ms=timing.huge_gaps,
+                          max_gap_ms=round(timing.max_gap_ms))
         unencrypted = getattr(self.voice, "frames_without_e2ee", None)
-        if isinstance(unencrypted, int) and isinstance(unencrypted_before, int):
-            report["unencrypted_frames"] = unencrypted - unencrypted_before
+        if isinstance(unencrypted, int) and isinstance(before["unencrypted"], int):
+            report["unencrypted_frames"] = unencrypted - before["unencrypted"]
+        cpu_before, cpu_after = before["cpu"], cpu_stats()
+        if cpu_before and cpu_after:
+            report["throttled_periods"] = cpu_after["throttled_periods"] - cpu_before["throttled_periods"]
+            seconds = time.monotonic() - before["at"]
+            if cpu_before.get("used_ms") is not None and cpu_after.get("used_ms") is not None and seconds > 0:
+                # The whole container's CPU while the song played, in % of one core (the free plan allows 15).
+                report["cpu_percent"] = round((cpu_after["used_ms"] - cpu_before["used_ms"]) / (seconds * 10), 1)
         return report
 
     async def _voice_back(self) -> bool:
@@ -618,8 +652,24 @@ class MusicManager:
             "recent_problems": recent(),
             "recent_songs": recent_songs(),
             "cpu": cpu_stats(),
+            "memory": self.memory(),
+            "lookups": {"in_bot": RUNS["bot"], "in_helper": RUNS["helper"]},
             "helper": get_worker().health() if get_worker() else {"running": False},
             "card": {"hindi_text_shaping": shaping_available()},
+        }
+
+    def memory(self) -> dict[str, Any]:
+        """The container's memory against the 512 MB limit, and what each of its processes holds (Linux)."""
+        worker = get_worker()
+        ffmpeg = [process_memory_mb(getattr(p._ffmpeg, "pid", None)) for p in list(self.players.values())]
+        return {
+            "container": memory_stats(),
+            "processes_mb": {
+                "bot": process_memory_mb(os.getpid()),
+                "helper": process_memory_mb(worker.pid) if worker else None,
+                "wireproxy": process_memory_mb(tunnel_pid()),
+                "ffmpeg": sum(mb for mb in ffmpeg if mb) or None,
+            },
         }
 
     def get(self, guild_id: int | None) -> GuildPlayer | None:
