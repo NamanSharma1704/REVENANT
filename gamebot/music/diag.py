@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import collections
 import gc
+import os
 import re
+import tempfile
 import time
 from typing import Any
 
@@ -102,17 +104,43 @@ def watch_gc() -> GcPauses:
 
 
 class TailBuffer:
-    """The end of FFmpeg's error output; discord.py writes it here from its stderr reader thread."""
+    """FFmpeg's error output, in a temporary file FFmpeg writes to itself; `last_line()` reads its end.
+
+    It has to be a real file. Given anything else as stderr, discord.py starts a thread that copies
+    FFmpeg's output across, and that thread never stops at end of file: once FFmpeg exits it spins at
+    full speed until the song has finished playing. FFmpeg finishes about 15 s before the end of a song
+    (the rest waits in the pipe), so on 5 Dec that spin used the whole 0.15 CPU allowance for the last
+    stretch of every song: about 400 short gaps each, and the speed-ups after them. Measured locally:
+    98% of a core while FFmpeg was gone, 0% with a file.
+    """
 
     def __init__(self, size: int = 2000) -> None:
-        self.data = bytearray()
         self.size = size
+        self._file = tempfile.TemporaryFile()
+
+    def fileno(self) -> int:
+        return self._file.fileno()  # what makes discord.py hand the file straight to FFmpeg
 
     def write(self, data: bytes) -> int:
-        self.data += data
-        del self.data[: -self.size]
+        self._file.write(data)
+        self._file.flush()
         return len(data)
 
     def last_line(self) -> str:
-        lines = [line.strip() for line in self.data.decode("utf-8", "ignore").splitlines() if line.strip()]
+        try:
+            fd = self._file.fileno()
+            size = os.fstat(fd).st_size
+            start = max(0, size - self.size)
+            if hasattr(os, "pread"):  # reads without moving the offset FFmpeg shares with us
+                data = os.pread(fd, size - start, start)
+            else:
+                self._file.seek(start)
+                data = self._file.read()
+                self._file.seek(0, os.SEEK_END)
+        except (OSError, ValueError):  # closed
+            return ""
+        lines = [line.strip() for line in data.decode("utf-8", "ignore").splitlines() if line.strip()]
         return lines[-1][:200] if lines else ""
+
+    def close(self) -> None:
+        self._file.close()

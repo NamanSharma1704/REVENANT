@@ -18,19 +18,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from gamebot.config import ConfigError, Settings, load_settings
-from gamebot.container import drop_privileges, keep_to_cores
+from gamebot.container import drop_privileges
 
 
 def _run_bot(settings: Settings) -> int:
-    cores = keep_to_cores()  # first, before any thread or child process exists: they inherit it
-
     import discord
 
     from gamebot.discord_ui.bot import GameBot
 
     discord.utils.setup_logging(level=getattr(logging, settings.log_level, logging.INFO), root=True)
-    if cores is not None:
-        logging.getLogger("gamebot").info("Running on CPU cores %s", cores)
     bot = GameBot(settings)
     try:
         bot.run(settings.discord_token or "", log_handler=None)

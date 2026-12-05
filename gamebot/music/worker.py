@@ -13,12 +13,13 @@ SIGSTOP and resuming it with SIGCONT. Bot plus helper then stay under the
 limit, so the host never has to freeze the audio. The helper runs at full
 speed when nothing is playing.
 
-A slice only limits CPU if the helper can't run on several cores at once:
-on 5 Dec, while the helper worked during a song, the audio had a gap every
-100 ms, one per slice, likely yt-dlp's JavaScript runtime running several
-threads in each. So the helper is pinned to one CPU core (pin_to_one_cpu),
-which its children inherit. Pausing needs POSIX signals, so on Windows
-(local development) background work simply stays in the bot.
+A slice only limits CPU if the helper can't run on several cores at once, so
+the helper is pinned to one CPU core (pin_to_one_cpu), which its children,
+such as yt-dlp's JavaScript runtime, inherit. (This was added on 5 Dec for
+gaps every 100 ms near the end of songs; those turned out to come from
+discord.py spinning after FFmpeg exits, see diag.TailBuffer. The pinning
+stays as a cheap bound.) Pausing needs POSIX signals, so on Windows (local
+development) background work simply stays in the bot.
 
 The helper also runs at the lowest CPU priority, so within its slices the
 bot's audio thread always goes first. When memory is tight and no music has
@@ -43,10 +44,9 @@ from typing import Any, Callable
 
 log = logging.getLogger(__name__)
 
-# 6 ms of every 100 ms for the helper. Pinned to one core, a slice can't use more CPU than its length,
-# and with the whole bot on two cores (container.keep_to_cores) the 15 ms (0.15 CPU) quota can't be
-# claimed in pieces by idle cores: 6 ms plus about 2 ms for the audio and FFmpeg, with slack for a late
-# stop, stays under it. (4 ms for a while on 5 Dec only made preparing the next song slower.)
+# 6 ms of every 100 ms for the helper. Pinned to one core, a slice can't use more CPU than its length:
+# 6 ms plus about 2 ms for the audio and FFmpeg, with slack for a late stop, stays under the 15 ms
+# (0.15 CPU) quota. (4 ms for a while on 5 Dec only made preparing the next song slower.)
 RUN_SECONDS = 0.006
 PERIOD_SECONDS = 0.1
 REQUEST_TIMEOUT_SECONDS = 240

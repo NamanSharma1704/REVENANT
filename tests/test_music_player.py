@@ -1358,3 +1358,41 @@ async def test_a_slow_banner_no_longer_holds_the_song_back(fake_audio, monkeypat
     assert drawn == [True]
     await _until(lambda: any(e.get("attachments") for e in player.channel.sent[0].edits))  # then added
     await manager.stop(1, None)
+
+
+# ------------------------------------------------------------------ the end-of-song spin (5 Dec)
+
+def test_ffmpeg_errors_go_to_a_real_file_ffmpeg_writes_itself():
+    import os
+
+    from gamebot.music.diag import TailBuffer
+
+    tail = TailBuffer()
+    os.write(tail.fileno(), b"[https @ 0x1] HTTP error 403 Forbidden\nError opening input: Server returned 403\n")
+    assert tail.last_line() == "Error opening input: Server returned 403"
+    tail.close()
+    assert tail.last_line() == ""
+
+
+def test_discord_py_hands_the_file_to_ffmpeg_without_a_copying_thread(monkeypatch):
+    """Given anything else, discord.py copies FFmpeg's stderr in a thread that never stops at end of file:
+    after FFmpeg exits it spun at 98% of a core until the song ended, and every song's end stuttered."""
+    from gamebot.music.diag import TailBuffer
+
+    spawned = {}
+
+    class FakeFFmpeg:
+        pid, returncode, stdout, stdin, stderr = 4321, None, SimpleNamespace(read=lambda n: b""), None, None
+
+        def __init__(self, args, **kwargs):
+            spawned.update(kwargs)
+
+        def poll(self):
+            return None
+
+    monkeypatch.setattr(discord.player.subprocess, "Popen", FakeFFmpeg)
+    errors = TailBuffer()
+    source = discord.FFmpegOpusAudio("https://example.com/a.webm", executable="ffmpeg", codec="copy", stderr=errors)
+    assert source._pipe_reader_thread is None  # no thread to spin
+    assert spawned["stderr"] is errors  # FFmpeg writes into the file itself
+    errors.close()

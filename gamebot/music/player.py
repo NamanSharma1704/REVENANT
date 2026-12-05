@@ -363,7 +363,9 @@ class GuildPlayer:
         track.played_via = stream.via
         track.duration = track.duration or stream.duration
         track.artwork = track.artwork or stream.artwork
-        ffmpeg_errors = TailBuffer()  # FFmpeg's own error text, e.g. "Server returned 403 Forbidden"
+        # FFmpeg's own error text, e.g. "Server returned 403 Forbidden", in a file FFmpeg writes itself
+        # (anything else made discord.py spin a thread at full speed after FFmpeg exits: see TailBuffer).
+        ffmpeg_errors = TailBuffer()
         try:
             source = discord.FFmpegOpusAudio(
                 stream.url, executable=ffmpeg_path(), stderr=ffmpeg_errors, **ffmpeg_options(stream, start=start_at)
@@ -423,6 +425,7 @@ class GuildPlayer:
             self._ffmpeg = None
 
         reason = ffmpeg_errors.last_line() or (playback_error[0][:200] if playback_error else "")
+        ffmpeg_errors.close()
         total = stream.duration or track.duration
         report = {
             "waited_s": waited,
