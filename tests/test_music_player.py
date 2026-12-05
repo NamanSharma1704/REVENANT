@@ -887,3 +887,53 @@ async def test_the_helper_is_parked_only_when_no_server_has_music(fake_audio, mo
         await manager.stop(2, None)
     finally:
         watch.cancel()
+
+
+# ------------------------------------------------------------------ Plan phase 3: what the card says while loading
+
+def test_loading_card_can_say_what_it_is_doing():
+    from gamebot.music.views import LOADING_FINDING
+
+    track = _tracks("one")[0]
+    kwargs = dict(elapsed=0, paused=False, loop="off", up_next=None, queue_count=0, queue_seconds=0, loading=True)
+    assert "Finding the audio" in card_parts(player_card(track, loading_text=LOADING_FINDING, **kwargs))[0]
+    assert "Starting" in card_parts(player_card(track, **kwargs))[0]
+
+
+async def test_card_says_finding_then_starting_while_a_song_is_looked_up(fake_audio, monkeypatch):
+    async def found_but_not_ready(track):
+        return Stream(url=f"stream:{track.title}", duration=track.duration, available_at=time.time() + 3)
+
+    async def no_wait(stream):
+        return None
+
+    monkeypatch.setattr(player_mod, "find_stream", found_but_not_ready)
+    monkeypatch.setattr(player_mod, "wait_until_ready", no_wait)
+    voice = FakeVoice()
+    manager, player = _player(voice)
+    player.queue.add(_tracks("one", duration=5))
+    player.ensure_running()
+    await _until(lambda: voice.played)
+    card = player.channel.sent[0]
+    assert "Finding the audio" in card_parts(card.kwargs["view"])[0]
+    assert "Starting" in card_parts(card.edits[0]["view"])[0]  # found; waiting for YouTube's link
+    await manager.stop(1, None)
+
+
+async def test_a_prepared_song_goes_straight_to_starting(fake_audio):
+    voice = FakeVoice()
+    manager, player = _player(voice)
+    track = _tracks("ready", duration=5)[0]
+    player.queue.add([track])
+
+    async def prepared():
+        return Stream(url="stream:ready", duration=5), time.monotonic()
+
+    task = asyncio.create_task(prepared())
+    await task
+    player._prefetch[track.uid] = task
+    player.ensure_running()
+    await _until(lambda: voice.played == ["stream:ready"])
+    assert "Starting" in card_parts(player.channel.sent[0].kwargs["view"])[0]
+    assert fake_audio == []  # not looked up again
+    await manager.stop(1, None)

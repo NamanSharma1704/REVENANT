@@ -36,7 +36,7 @@ from gamebot.music.worker import ExtractWorker, get_worker, set_worker, supporte
 from gamebot.music.ytdl import BACKGROUND, RUNS, BotCheckError, TunnelNotReady, deno_path
 from gamebot.music.card import CARD_FILENAME, make_banner, shaping_available
 from gamebot.music.diag import TailBuffer, note, recent, recent_songs, scrub, song
-from gamebot.music.views import banner_text, finished_card, player_card, queue_pages
+from gamebot.music.views import LOADING_FINDING, LOADING_STARTING, banner_text, finished_card, player_card, queue_pages
 from gamebot.music.voice import (
     SendTiming,
     TrackedVoiceClient,
@@ -92,6 +92,7 @@ class GuildPlayer:
         self.panel: discord.Message | None = None
         self._banner_on_panel = False  # whether the posted card carries the song's banner image
         self.loading = False
+        self.loading_text = LOADING_STARTING  # what the card says while loading
         self.closed = False
         self.stream: Stream | None = None  # what is playing now
         self._ffmpeg: Any = None  # FFmpeg's process while it plays (for its memory in /healthz)
@@ -145,6 +146,7 @@ class GuildPlayer:
             queue_count=len(self.queue.upcoming),
             queue_seconds=self.queue.seconds_left(),
             loading=self.loading,
+            loading_text=self.loading_text,
             banner=self._banner_on_panel if banner is None else banner,
             controls=controls,
         )
@@ -288,8 +290,12 @@ class GuildPlayer:
         self._done.clear()
         began = time.monotonic()
         self.loading = True
+        # Already prepared (prefetched): only the link's short wait is left. Otherwise it is looked up first.
+        self.loading_text = LOADING_STARTING if retry and self._prepared(track) else LOADING_FINDING
         if retry:
-            await self._post_panel()  # the song's card appears at once, marked as starting
+            await self._post_panel()  # the song's card appears at once, marked as loading
+        else:
+            await self._update_panel()  # a retry or a resume: the card says the audio is being found again
         self._loader = asyncio.create_task(self._stream_for(track, fresh=not retry))
         try:
             await asyncio.wait({self._loader})
@@ -554,8 +560,15 @@ class GuildPlayer:
             task.cancel()
         if stream is None:
             stream, _ = await self._fetch(track)
+        if self.loading_text == LOADING_FINDING and stream.available_at and stream.available_at - time.time() > 1:
+            self.loading_text = LOADING_STARTING  # found; YouTube's link needs a few more seconds
+            await self._update_panel()
         await wait_until_ready(stream)
         return stream
+
+    def _prepared(self, track: Track) -> bool:
+        task = self._prefetch.get(track.uid)
+        return task is not None and task.done() and not task.cancelled() and task.exception() is None
 
     # ------------------------------------------------------------ the card
 

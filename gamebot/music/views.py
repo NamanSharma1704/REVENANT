@@ -19,6 +19,9 @@ log = logging.getLogger(__name__)
 
 MUSIC_COLOR = discord.Color.from_rgb(155, 89, 182)  # purple, apart from the gold/blue/green game feeds
 BAR_WIDTH = 18
+# What the card says before a song's audio starts: looking it up on YouTube, then waiting for the link.
+LOADING_FINDING = "🔍 Finding the audio…"
+LOADING_STARTING = "⏳ Starting…"
 QUEUE_PAGE_SIZE = 10
 
 
@@ -75,6 +78,7 @@ def player_card(
     queue_count: int,
     queue_seconds: float,
     loading: bool = False,
+    loading_text: str | None = None,
     banner: bool = False,
     controls: bool = True,
 ) -> discord.ui.LayoutView:
@@ -99,7 +103,7 @@ def player_card(
         box.add_item(discord.ui.TextDisplay("\n".join(lines)))
 
     if loading:
-        status = "⏳ Starting…"
+        status = loading_text or LOADING_STARTING
     else:
         status = ("⏸ Paused  " if paused else "") + progress_bar(elapsed, track.duration)
     details = [f"Up next **{_plain(up_next.label, 70)}**" if up_next else "Nothing up next"]
