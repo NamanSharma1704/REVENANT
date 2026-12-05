@@ -4,10 +4,13 @@ YouTube answers a hosting provider's data-center address with "confirm you're
 not a bot". Cloudflare WARP exits are shared with many ordinary users, and
 YouTube accepts some of them: on 30 Nov 2026 it accepted WARP's IPv6 exit and
 refused its IPv4 exit through Cloudflare's Manchester location, while through
-Singapore (where Render's server connects) it refused the IPv6 exit. Which
-exit works depends on the location, so the tunnel carries one address family
-at a time (IPv6 first, or WARP_EXIT=ipv4) and switches to the other when
-YouTube refuses the current one. A refused exit is skipped for 30 minutes.
+Singapore it refused the IPv6 exit. Through Frankfurt, where the bot now runs,
+it refused IPv6 on 2 Dec and at the first request after the restarts on 4 and
+5 Dec, and accepted IPv4 every time. Which exit works depends on the location, so the tunnel carries one
+address family at a time (IPv4 first, or WARP_EXIT=ipv6) and switches to the
+other when YouTube refuses the current one. A refused exit is skipped for 30
+minutes. Starting on a refused exit is costly: the first song after a restart
+waited about two minutes on 5 Dec while the tunnel moved to the other exit.
 
 When the wgcf and wireproxy tools are installed (the Docker image has them),
 the bot:
@@ -52,6 +55,7 @@ RESTART_DELAYS = (5, 15, 60, 300)
 # often times out and the automatic retry 5 seconds later works, so this covers one retry.
 WAIT_FOR_START_SECONDS = START_TIMEOUT_SECONDS * 2 + 15
 FAMILIES = ("ipv6", "ipv4")
+DEFAULT_FAMILY = "ipv4"  # the exit tried first (see the module docstring); WARP_EXIT overrides it
 LABELS = {"ipv6": "IPv6", "ipv4": "IPv4"}
 # After YouTube refuses an exit, don't switch back to it for this long.
 SKIP_REFUSED_EXIT_SECONDS = 30 * 60
@@ -150,8 +154,8 @@ class WarpTunnel:
         # often "data/...") would otherwise point at a folder inside itself that doesn't exist.
         self.state_dir = Path(state_dir).absolute()
         self.port = port
-        first = (family or os.environ.get("WARP_EXIT", "ipv6")).strip().lower()
-        self.family = first if first in FAMILIES else "ipv6"
+        first = (family or os.environ.get("WARP_EXIT", DEFAULT_FAMILY)).strip().lower()
+        self.family = first if first in FAMILIES else DEFAULT_FAMILY
         self.refused_at: dict[str, float] = {}  # family -> time.monotonic() YouTube refused it
         self.proxy: str | None = None
         self.state = "not started"

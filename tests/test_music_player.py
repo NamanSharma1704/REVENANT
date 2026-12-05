@@ -937,3 +937,69 @@ async def test_a_prepared_song_goes_straight_to_starting(fake_audio):
     assert "Starting" in card_parts(player.channel.sent[0].kwargs["view"])[0]
     assert fake_audio == []  # not looked up again
     await manager.stop(1, None)
+
+
+# ------------------------------------------------------------------ the first minutes after a restart
+
+async def test_card_says_when_the_song_waits_for_the_youtube_connection(fake_audio, monkeypatch):
+    """On 5 Dec a first song sat on "Finding the audio..." for two minutes while the tunnel switched exits."""
+    tunnel = {"up": False}
+
+    async def slow_find(track):
+        await _until(lambda: tunnel["up"], timeout=2)
+        return Stream(url=f"stream:{track.title}", duration=track.duration)
+
+    monkeypatch.setattr(player_mod, "find_stream", slow_find)
+    monkeypatch.setattr(player_mod, "LOADING_CHECK_SECONDS", 0.05)
+    monkeypatch.setattr(player_mod, "tunnel_expected", lambda: True)
+    monkeypatch.setattr(player_mod, "current_exit", lambda: "ipv4" if tunnel["up"] else None)
+    voice = FakeVoice()
+    manager, player = _player(voice)
+    player.queue.add(_tracks("one", duration=5))
+    player.ensure_running()
+    await _until(lambda: player.channel.sent and player.channel.sent[0].edits)
+    card = player.channel.sent[0]
+    assert "waiting for the YouTube connection" in card_parts(card.edits[0]["view"])[0]
+    tunnel["up"] = True
+    await _until(lambda: voice.played == ["stream:one"])
+    await manager.stop(1, None)
+
+
+async def test_self_test_steps_aside_when_music_is_already_in_use(fake_audio, monkeypatch):
+    ran = []
+
+    async def fake_check():
+        ran.append(True)
+        return {"ok": True}
+
+    monkeypatch.setattr(player_mod, "check_playback", fake_check)
+    voice = FakeVoice()
+    manager, player = _player(voice)  # someone used /play right after the restart
+    manager.start_self_test(delay=0)
+    await _until(lambda: manager.self_test.get("status", "").startswith("skipped"))
+    assert ran == []
+    await manager.stop(1, None)
+    manager.start_self_test(delay=0)  # nobody listening: it runs
+    await _until(lambda: manager.self_test.get("ok") is True)
+    assert ran == [True]
+
+
+async def test_helper_process_waits_for_the_first_player_instead_of_the_boot(fake_audio, monkeypatch):
+    from gamebot.music import worker as worker_mod
+
+    helper = FakeHelper()
+    helper.pid = None  # created, not started
+    monkeypatch.setattr(worker_mod, "_WORKER", None)
+    monkeypatch.setattr(player_mod, "worker_supported", lambda: True)
+    monkeypatch.setattr(player_mod, "ExtractWorker", lambda audio_playing: helper)
+    manager = MusicManager(bot=SimpleNamespace(), http=SimpleNamespace())
+    manager.start_worker()
+    try:
+        await asyncio.sleep(0.05)
+        assert worker_mod._WORKER is helper and helper.pinged == 0  # nothing loaded at boot
+        guild = SimpleNamespace(id=3, voice_client=None, me=SimpleNamespace(id=99), get_member=lambda uid: None)
+        manager.get_or_create(guild)
+        await _until(lambda: helper.pinged == 1, timeout=1)
+        await manager.stop(3, None)
+    finally:
+        manager._helper_watch.cancel()

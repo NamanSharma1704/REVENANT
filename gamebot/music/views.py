@@ -22,6 +22,8 @@ BAR_WIDTH = 18
 # What the card says before a song's audio starts: looking it up on YouTube, then waiting for the link.
 LOADING_FINDING = "🔍 Finding the audio…"
 LOADING_STARTING = "⏳ Starting…"
+# While the WARP tunnel (re)starts, every YouTube lookup waits for it; say so rather than look stuck.
+LOADING_TUNNEL = "🔍 Finding the audio… (waiting for the YouTube connection to start)"
 QUEUE_PAGE_SIZE = 10
 
 

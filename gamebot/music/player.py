@@ -31,12 +31,20 @@ from gamebot.music.audio import (
 from gamebot.music.models import Resolved, Stream, Track
 from gamebot.music.queue import MusicQueue
 from gamebot.music.sources import MusicResolver, spotify_track_artwork
-from gamebot.music.warp import start_tunnel, stop_tunnel, tunnel_pid, tunnel_status
+from gamebot.music.warp import current_exit, start_tunnel, stop_tunnel, tunnel_expected, tunnel_pid, tunnel_status
 from gamebot.music.worker import ExtractWorker, get_worker, set_worker, supported as worker_supported
 from gamebot.music.ytdl import BACKGROUND, RUNS, BotCheckError, TunnelNotReady, deno_path
 from gamebot.music.card import CARD_FILENAME, make_banner, shaping_available
 from gamebot.music.diag import TailBuffer, note, recent, recent_songs, scrub, song
-from gamebot.music.views import LOADING_FINDING, LOADING_STARTING, banner_text, finished_card, player_card, queue_pages
+from gamebot.music.views import (
+    LOADING_FINDING,
+    LOADING_STARTING,
+    LOADING_TUNNEL,
+    banner_text,
+    finished_card,
+    player_card,
+    queue_pages,
+)
 from gamebot.music.voice import (
     SendTiming,
     TrackedVoiceClient,
@@ -65,6 +73,8 @@ MAX_RESUMES = 3  # per song, so a stream that keeps dying can't loop forever
 ARTWORK_WAIT_SECONDS = 5
 # discord.py reconnects a dropped voice connection by itself; a song found meanwhile waits this long for it.
 VOICE_RECONNECT_SECONDS = 20
+# While a song is looked up, how often the card checks whether it is waiting for the WARP tunnel.
+LOADING_CHECK_SECONDS = 5
 # Right after joining, Discord's voice encryption (DAVE) may still be setting up; listeners' apps drop
 # frames sent before it is ready, cutting a song's first moments. Wait this long for it at most.
 ENCRYPTION_WAIT_SECONDS = 1.5
@@ -298,7 +308,10 @@ class GuildPlayer:
             await self._update_panel()  # a retry or a resume: the card says the audio is being found again
         self._loader = asyncio.create_task(self._stream_for(track, fresh=not retry))
         try:
-            await asyncio.wait({self._loader})
+            while not self._loader.done():
+                await asyncio.wait({self._loader}, timeout=LOADING_CHECK_SECONDS)
+                if not self._loader.done():
+                    await self._explain_wait()
         finally:
             self.loading = False
         loader, self._loader = self._loader, None
@@ -566,6 +579,14 @@ class GuildPlayer:
         await wait_until_ready(stream)
         return stream
 
+    async def _explain_wait(self) -> None:
+        """A lookup taking a while: if it is waiting for the WARP tunnel, say so on the card."""
+        waiting = tunnel_expected() and current_exit() is None
+        text = LOADING_TUNNEL if waiting else (LOADING_FINDING if self.loading_text == LOADING_TUNNEL else None)
+        if text and text != self.loading_text:
+            self.loading_text = text
+            await self._update_panel()
+
     def _prepared(self, track: Track) -> bool:
         task = self._prefetch.get(track.uid)
         return task is not None and task.done() and not task.cancelled() and task.exception() is None
@@ -650,19 +671,15 @@ class MusicManager:
         self._helper_watch: asyncio.Task | None = None
 
     def start_worker(self) -> None:
-        """Start the helper process for background yt-dlp work (Linux/macOS; on Windows it stays in the bot)."""
+        """Set up the helper for background yt-dlp work (Linux/macOS; on Windows it stays in the bot).
+
+        Its process isn't started here: the first minutes after a restart are the busiest for the 0.15
+        CPU (the tunnel, the feed syncs, the self-test), and loading yt-dlp there too slowed the tunnel's
+        start on 5 Dec. The first player starts it (_wake_helper), while its first song is looked up.
+        """
         if not worker_supported() or get_worker() is not None:
             return
-        worker = ExtractWorker(self._audio_playing)
-        set_worker(worker)
-
-        async def warm_up() -> None:
-            try:
-                await worker.ping()  # loads yt-dlp now, before any music needs the CPU
-            except Exception:
-                log.warning("The yt-dlp helper process did not start", exc_info=True)
-
-        asyncio.create_task(warm_up(), name="extract-worker-warm-up")
+        set_worker(ExtractWorker(self._audio_playing))
         self._helper_watch = asyncio.create_task(self._park_idle_helper(), name="extract-worker-idle")
 
     async def _park_idle_helper(self) -> None:
@@ -715,6 +732,11 @@ class MusicManager:
     def start_self_test(self, delay: float = 90) -> None:
         async def run() -> None:
             await asyncio.sleep(delay)  # let Discord connect and the first syncs run
+            if self.players:
+                # Music is already in use: its songs show whether YouTube works, and a test lookup now
+                # would only compete with them for the CPU (on 5 Dec it held a first song up).
+                self.self_test = {"ok": None, "status": "skipped: music was already in use"}
+                return
             self.self_test = {"ok": None, "status": "running"}
             self.self_test = await check_playback()
             log.info("Music self-test: %s", self.self_test)

@@ -102,7 +102,7 @@ async def test_settings_files_are_written_for_a_private_proxy(monkeypatch, tmp_p
     text = config.read_text()
     assert "BindAddress = 127.0.0.1:25345" in text  # reachable only from inside the container
     tunnel_file = Path(text.split("WGConfig = ", 1)[1].splitlines()[0])
-    assert "AllowedIPs = ::/0" in tunnel_file.read_text()
+    assert "AllowedIPs = 0.0.0.0/0" in tunnel_file.read_text()  # IPv4 first by default
 
     ran.clear()
     await tunnel._prepare("wgcf")  # the device is reused while the files survive
@@ -125,10 +125,12 @@ def test_exit_choice_skips_recently_refused_exits(tmp_path):
 
 
 def test_first_exit_can_be_chosen(monkeypatch, tmp_path):
-    monkeypatch.setenv("WARP_EXIT", "ipv4")
-    assert warp.WarpTunnel(tmp_path).family == "ipv4"
-    monkeypatch.setenv("WARP_EXIT", "nonsense")
+    monkeypatch.delenv("WARP_EXIT", raising=False)
+    assert warp.WarpTunnel(tmp_path).family == "ipv4"  # YouTube kept refusing IPv6 through Frankfurt
+    monkeypatch.setenv("WARP_EXIT", "ipv6")
     assert warp.WarpTunnel(tmp_path).family == "ipv6"
+    monkeypatch.setenv("WARP_EXIT", "nonsense")
+    assert warp.WarpTunnel(tmp_path).family == "ipv4"
 
 
 async def test_switching_restarts_the_tunnel_on_the_other_exit(monkeypatch, tmp_path):
