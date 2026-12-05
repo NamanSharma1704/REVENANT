@@ -20,12 +20,12 @@ import discord
 from gamebot.discord_ui.pagination import send_pages
 from gamebot.http import HttpClient, SourceError
 from gamebot.music.audio import YOUTUBE, check_playback, ffmpeg_options, ffmpeg_path, find_stream, wait_until_ready
-from gamebot.music.models import Stream, Track
+from gamebot.music.models import Resolved, Stream, Track
 from gamebot.music.queue import MusicQueue
 from gamebot.music.sources import MusicResolver, spotify_track_artwork
 from gamebot.music.warp import start_tunnel, stop_tunnel, tunnel_pid, tunnel_status
 from gamebot.music.worker import ExtractWorker, get_worker, set_worker, supported as worker_supported
-from gamebot.music.ytdl import BACKGROUND, RUNS, BotCheckError, deno_path
+from gamebot.music.ytdl import BACKGROUND, RUNS, BotCheckError, TunnelNotReady, deno_path
 from gamebot.music.card import CARD_FILENAME, make_banner, shaping_available
 from gamebot.music.diag import TailBuffer, note, recent, recent_songs, scrub, song
 from gamebot.music.views import banner_text, finished_card, player_card, queue_pages
@@ -432,6 +432,13 @@ class GuildPlayer:
         return self.voice is not None and not self.closed
 
     async def _failed(self, track: Track, exc: BaseException | None) -> None:
+        if isinstance(exc, TunnelNotReady):
+            # Every song would wait for the tunnel the same way. YouTube refused nothing, so say what it is.
+            self._failures = MAX_FAILURES_IN_A_ROW
+            self._stop_reason = f"Stopped: {exc}"
+            self.manager.last_problem = f"{time.strftime('%Y-%m-%d %H:%M:%S')} UTC: {exc}"[:300]
+            note("tunnel not ready", str(exc))
+            return
         if isinstance(exc, BotCheckError):
             # Every other song would fail the same way, so stop instead of skipping through the queue.
             self._failures = MAX_FAILURES_IN_A_ROW
@@ -619,6 +626,22 @@ class MusicManager:
 
     def _audio_playing(self) -> bool:
         return any(p.voice is not None and p.voice.is_playing() for p in list(self.players.values()))
+
+    async def resolve(self, query: str) -> Resolved:
+        """Turn what someone typed into /play into tracks.
+
+        While music plays, its yt-dlp lookups (a song name, a YouTube link) run in the rationed helper
+        like the next song's, not in the bot beside the audio thread. The reply then takes a few seconds
+        longer; the audio keeps its CPU. With nothing playing they run in the bot at full speed.
+        """
+        if not self._audio_playing():
+            return await self.resolver.resolve(query)
+
+        async def rationed() -> Resolved:
+            BACKGROUND.set(True)  # this task only
+            return await self.resolver.resolve(query)
+
+        return await asyncio.create_task(rationed())
 
     def start_warp(self, state_dir) -> None:
         """Start the WARP tunnel for YouTube in the background (skipped when the tools are missing)."""

@@ -39,8 +39,16 @@ import aiohttp
 from gamebot.http import SourceError
 from gamebot.music.diag import note
 from gamebot.music.models import Stream, Track
-from gamebot.music.warp import FAMILIES, current_exit, recheck_tunnel, switch_exit, youtube_proxy
-from gamebot.music.ytdl import BotCheckError, StalledError, is_stall, is_youtube, ytdl_extract
+from gamebot.music.warp import FAMILIES, current_exit, recheck_tunnel, switch_exit, tunnel_expected, youtube_proxy
+from gamebot.music.ytdl import (
+    TUNNEL_NOT_READY,
+    BotCheckError,
+    StalledError,
+    TunnelNotReady,
+    is_stall,
+    is_youtube,
+    ytdl_extract,
+)
 
 log = logging.getLogger(__name__)
 
@@ -140,13 +148,29 @@ def _has_unwanted(title: str, original: str) -> bool:
     return any(f" {w} " in f" {title} " and f" {w} " not in f" {original} " for w in UNWANTED)
 
 
+# Where a song's main title ends: 'Kesariya (From "Brahmastra")', "Get Lucky (feat. ...)", "Song - Remastered".
+_EXTRA = re.compile(r"\s[(\[]|\s-\s|\sfeat\.?\s|\sft\.?\s|\swith\s", re.IGNORECASE)
+# Uploads that are the studio recording itself: "Official Audio" and YouTube's auto-made "Artist - Topic" channels.
+STUDIO_BONUS = 2.0
+
+
 def score_candidate(track: Track, entry: dict[str, Any]) -> float:
-    """How likely a search result is the same recording as ``track`` (higher is better)."""
+    """How likely a search result is the same recording as ``track`` (higher is better).
+
+    Title words are counted against the song's main title, so an upload that names the film or the
+    featured artists differently isn't marked down; the rest of the title adds a little, which still
+    prefers the live upload when "Numb (Live)" is asked for. Matters most when the song's length is
+    unknown (Tidal links), where the title decides.
+    """
     title = words(entry.get("title"))
+    title_words = set(title.split())
     uploader = words(entry.get("uploader") or entry.get("channel"))
     want = words(track.title)
-    want_words = set(want.split())
-    score = 3.0 * len(want_words & set(title.split())) / max(1, len(want_words))
+    main = set(words(_EXTRA.split(track.title, maxsplit=1)[0]).split()) or set(want.split())
+    extra = set(want.split()) - main
+    score = 3.0 * len(main & title_words) / len(main) if main else 0.0
+    if extra:
+        score += len(extra & title_words) / len(extra)
     if track.artist:
         artist_words = set(words(track.artist.split(",")[0]).split())
         if artist_words and artist_words <= set((title + " " + uploader).split()):
@@ -155,15 +179,12 @@ def score_candidate(track: Track, entry: dict[str, Any]) -> float:
     if track.duration and duration:
         diff = abs(float(duration) - track.duration)
         score += 4 if diff <= 3 else 2 if diff <= 10 else -3 if diff > 30 else 0
-    for word in UNWANTED:
+    for word in UNWANTED:  # against the full title: a "Numb (Live)" request wants the live upload
         if f" {word} " in f" {title} " and f" {word} " not in f" {want} ":
             score -= 3
     if "official audio" in title or uploader.endswith(" topic"):
-        score += 1.5
+        score += STUDIO_BONUS
     return score
-
-
-_EXTRA = re.compile(r"\s[(\[]|\s-\s|\sfeat\.?\s|\sft\.?\s|\swith\s", re.IGNORECASE)
 
 
 def title_matches(track: Track, title: str | None) -> bool:
@@ -271,8 +292,11 @@ async def youtube_audio(url: str) -> Stream:
         raise BotCheckError(REFUSED)
     for _ in FAMILIES:
         exit_used = current_exit()
+        proxy = await youtube_proxy()
+        if proxy is None and tunnel_expected():
+            raise TunnelNotReady(TUNNEL_NOT_READY)  # never direct: YouTube refuses the server's own address
         try:
-            return await _youtube_audio_via(url, await youtube_proxy())
+            return await _youtube_audio_via(url, proxy)
         except _ServerRefused as refused:
             if await switch_exit(exit_used, "song request"):
                 continue
@@ -339,6 +363,8 @@ async def youtube_lookup(query_url: str, *, retry_stall: bool = True, **kwargs: 
         exit_used = current_exit()
         try:
             return await ytdl_extract(query_url, flat=True, **kwargs)
+        except TunnelNotReady:
+            raise  # nothing was refused: no exit switch, no pause
         except BotCheckError as exc:  # before SourceError: a BotCheckError is also a SourceError
             if await switch_exit(exit_used, "search"):
                 continue

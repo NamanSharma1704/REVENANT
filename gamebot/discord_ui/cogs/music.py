@@ -128,7 +128,7 @@ class Music(commands.Cog):
 
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
-            resolved = await self.manager.resolver.resolve(query)
+            resolved = await self.manager.resolve(query)
         except UnsupportedLink as exc:
             await interaction.followup.send(embed=error_embed(str(exc)), ephemeral=True)
             return

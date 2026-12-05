@@ -99,6 +99,21 @@ def test_live_version_is_fine_when_asked_for():
     assert audio.score_candidate(track, live) > audio.score_candidate(track, studio)
 
 
+def test_official_audio_wins_when_only_the_title_can_decide():
+    """Tidal songs have no length. The film name in the request must not favour an upload that copies it."""
+    track = Track(title='Kesariya (From "Brahmastra")', artist="Arijit Singh")
+    official = {"title": "Kesariya - Arijit Singh (Official Audio)", "uploader": "Sony Music India"}
+    copycat = {"title": "Kesariya From Brahmastra | Full Song | Arijit Singh", "uploader": "Filmi Songs"}
+    assert audio.score_candidate(track, official) > audio.score_candidate(track, copycat)
+
+
+def test_the_requested_version_still_beats_the_plain_one_at_equal_length():
+    track = Track(title="Numb (Live)", artist="Linkin Park", duration=200)
+    live = {"title": "Linkin Park - Numb (Live)", "uploader": "Linkin Park", "duration": 200}
+    studio = {"title": "Linkin Park - Numb", "uploader": "Linkin Park", "duration": 200}
+    assert audio.score_candidate(track, live) > audio.score_candidate(track, studio)
+
+
 def test_non_latin_titles_still_match():
     assert audio.words("केसरिया (Kesariya)") == "केसरिया kesariya"
     track = Track(title="केसरिया", artist="अरिजीत सिंह", duration=268)
@@ -724,3 +739,51 @@ async def test_voice_that_never_comes_back_stops_the_player_with_a_message(fake_
     await _until(told)
     assert player.closed and voice.played == [] and fake_audio == ["one"]  # one lookup, not the whole queue
     assert diag.recent()[-1]["kind"] == "voice lost"
+
+
+async def test_play_lookups_run_in_the_helper_while_music_plays(fake_audio):
+    """Plan 1.1: a /play during a song mustn't run yt-dlp in the bot beside the audio thread."""
+    from gamebot.music.ytdl import BACKGROUND
+
+    seen = []
+
+    class Resolver:
+        async def resolve(self, query):
+            seen.append(BACKGROUND.get())
+            return Resolved([])
+
+    voice = FakeVoice(play_seconds=5)
+    manager, player = _player(voice)
+    manager.resolver = Resolver()
+    await manager.resolve("nothing playing yet")
+    player.queue.add(_tracks("one", duration=300))
+    player.ensure_running()
+    await _until(lambda: voice.playing)
+    await manager.resolve("during the song")
+    assert seen == [False, True] and BACKGROUND.get() is False  # only that lookup's task was marked
+    await manager.stop(1, None)
+
+
+async def test_a_restarting_tunnel_stops_the_player_with_its_own_message(fake_audio, monkeypatch):
+    """Plan 1.2: not "YouTube is refusing this server", and not a skip through the whole queue."""
+    from gamebot.music import diag
+    from gamebot.music.ytdl import TUNNEL_NOT_READY, TunnelNotReady
+
+    async def tunnel_down(track):
+        fake_audio.append(track.title)
+        raise TunnelNotReady(TUNNEL_NOT_READY)
+
+    monkeypatch.setattr(player_mod, "find_stream", tunnel_down)
+    voice = FakeVoice()
+    manager, player = _player(voice)
+    player.queue.add(_tracks("one", "two", duration=5))
+    player.ensure_running()
+    card = None
+
+    def told():
+        nonlocal card
+        card = player.channel.sent[-1] if player.channel.sent else None
+        return card is not None and any("tunnel is restarting" in card_parts(e["view"])[0] for e in card.edits if e.get("view"))
+
+    await _until(told)
+    assert fake_audio == ["one"] and diag.recent()[-1]["kind"] == "tunnel not ready"

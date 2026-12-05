@@ -485,3 +485,56 @@ async def test_lookups_are_counted_by_where_they_ran(monkeypatch):
 
     await asyncio.create_task(prefetch())
     assert ytdl.RUNS == {"bot": 1, "helper": 1}
+
+
+# ------------------------------------------------------------------ the tunnel restarting (Plan 1.2)
+
+async def test_no_direct_youtube_requests_while_the_tunnel_restarts(monkeypatch, links):
+    async def no_proxy():
+        return None
+
+    fake = _use(monkeypatch, FakeYouTube(search=[{"url": "https://www.youtube.com/watch?v=k"}]))
+    monkeypatch.setattr(audio, "youtube_proxy", no_proxy)
+    monkeypatch.setattr(audio, "tunnel_expected", lambda: True)
+    with pytest.raises(ytdl.TunnelNotReady, match="tunnel is restarting"):
+        await audio.find_stream(Track(title="x", playable_url="https://www.youtube.com/watch?v=t"))
+    assert fake.calls == [] and not audio.YOUTUBE.blocked  # nothing sent, YouTube not paused
+
+
+async def test_a_search_while_the_tunnel_restarts_neither_switches_nor_pauses(monkeypatch):
+    switched = []
+
+    async def not_ready(url, **kw):
+        raise ytdl.TunnelNotReady(ytdl.TUNNEL_NOT_READY)
+
+    async def fake_switch(from_family, reason):
+        switched.append(from_family)
+        return True
+
+    monkeypatch.setattr(audio, "ytdl_extract", not_ready)
+    monkeypatch.setattr(audio, "switch_exit", fake_switch)
+    with pytest.raises(ytdl.TunnelNotReady):
+        await audio.youtube_lookup("ytsearch1:x")
+    assert switched == [] and not audio.YOUTUBE.blocked
+
+
+async def test_ytdl_refuses_to_send_youtube_direct_while_the_tunnel_restarts(monkeypatch):
+    async def no_proxy():
+        return None
+
+    ran = []
+    monkeypatch.setattr(ytdl, "youtube_proxy", no_proxy)
+    monkeypatch.setattr(ytdl, "tunnel_expected", lambda: True)
+    monkeypatch.setattr(ytdl, "_extract", lambda url, opts: ran.append(url) or {})
+    with pytest.raises(ytdl.TunnelNotReady):
+        await ytdl.ytdl_extract("ytsearch1:x", flat=True)
+    await ytdl.ytdl_extract("https://soundcloud.com/a/b")  # other sites never used the tunnel
+    assert ran == ["https://soundcloud.com/a/b"]
+
+
+async def test_without_a_tunnel_youtube_goes_direct(monkeypatch):
+    """Local development has no WARP tools: that is not "restarting"."""
+    from gamebot.music import warp
+
+    monkeypatch.setattr(warp, "TUNNEL", None)
+    assert warp.tunnel_expected() is False

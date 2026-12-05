@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 import yt_dlp
 
 from gamebot.http import SourceError
-from gamebot.music.warp import youtube_proxy
+from gamebot.music.warp import tunnel_expected, youtube_proxy
 from gamebot.music.worker import WorkerError, get_worker
 
 log = logging.getLogger(__name__)
@@ -67,6 +67,22 @@ def is_youtube_request(url: str) -> bool:
 
 class BotCheckError(SourceError):
     """YouTube asked to "confirm you're not a bot" (common from cloud server addresses)."""
+
+
+class TunnelNotReady(BotCheckError):
+    """The WARP tunnel is (re)starting and didn't come up in time. Like a bot check it stops the player
+    (every song would fail the same way), but YouTube itself refused nothing: no pause, no exit switch."""
+
+
+TUNNEL_NOT_READY = "The YouTube tunnel is restarting. Try `/play` again in a minute."
+
+
+async def youtube_proxy_or_stop() -> str | None:
+    """The proxy for a YouTube request; raises TunnelNotReady instead of going direct while it is down."""
+    proxy = await youtube_proxy()
+    if proxy is None and tunnel_expected():
+        raise TunnelNotReady(TUNNEL_NOT_READY)
+    return proxy
 
 
 class StalledError(SourceError):
@@ -157,7 +173,7 @@ async def ytdl_extract(
         _slots = asyncio.Semaphore(MAX_PARALLEL)
     youtube = is_youtube_request(url)
     if proxy == AUTO:
-        proxy = await youtube_proxy() if youtube else None
+        proxy = await youtube_proxy_or_stop() if youtube else None
     opts = _options(flat=flat, limit=limit, audio=audio, clients=clients, proxy=proxy, youtube=youtube)
     helper = get_worker() if BACKGROUND.get() else None
     try:

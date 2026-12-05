@@ -418,6 +418,15 @@ async def youtube_proxy() -> str | None:
     return await TUNNEL.wait_settled() if TUNNEL is not None else None
 
 
+def tunnel_expected() -> bool:
+    """Whether YouTube traffic should go through the tunnel (it is installed, on and being run).
+
+    When it is, a request that finds no proxy must not go direct: YouTube refuses the server's own
+    address, and that refusal would pause YouTube for minutes after the tunnel is back.
+    """
+    return TUNNEL is not None and TUNNEL._task is not None and not TUNNEL._task.done()
+
+
 def current_exit() -> str | None:
     """The exit family YouTube requests are using right now (None when going direct)."""
     return TUNNEL.family if TUNNEL is not None and TUNNEL.proxy else None
